@@ -1,0 +1,1763 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { BookOpen, CheckCircle2, Compass, GitMerge, Undo2, X } from 'lucide-react';
+import { api, ApiError } from './api';
+import type { StoryPayload } from './api';
+import type { AccountModalTab } from './components/AccountMenu';
+import { AccountProfileModal } from './components/AccountProfileModal';
+import { AuthModal } from './components/AuthModal';
+import type { AuthTab } from './components/AuthModal';
+import { ChapterSidebar } from './components/ChapterSidebar';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { ErrorBanner } from './components/ErrorBanner';
+import { ExportModal } from './components/ExportModal';
+import { LibraryView } from './components/LibraryView';
+import { MergeChapterModal } from './components/MergeChapterModal';
+import { MonacoChapterEditor } from './components/MonacoChapterEditor';
+import { OpenRouterModal } from './components/OpenRouterModal';
+import { OutlineDrawer } from './components/OutlineDrawer';
+import { ReaderDock } from './components/ReaderDock';
+import { ReaderView } from './components/ReaderView';
+import { RichTextView } from './components/RichTextView';
+import { SplitChapterModal } from './components/SplitChapterModal';
+import { StorySettingsModal } from './components/StorySettingsModal';
+import { SvgIllustrationModal } from './components/SvgIllustrationModal';
+import { TopControlBar } from './components/TopControlBar';
+import type { WorkspaceView } from './components/TopControlBar';
+import { loadReaderPrefs, saveReaderPrefs, useReadAloud } from './hooks/useReadAloud';
+import type { ReaderPreferences } from './hooks/useReadAloud';
+import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, isOpenRouterModelId } from './types';
+import type {
+  AccessTier,
+  AuthUser,
+  BrainstormPath,
+  Chapter,
+  ContinueDestination,
+  EngagementStats,
+  GenerationAction,
+  OpenRouterConfigState,
+  OpenRouterModelOption,
+  ReactionType,
+  SavedPrompt,
+  Story,
+  StoryDetail,
+  StoryLength,
+  TargetAudience,
+  WritingStyle,
+} from './types';
+
+interface AppError {
+  message: string;
+  code?: string;
+  retryable?: boolean;
+  retryFn?: () => void;
+}
+
+interface RecentGenerationNotice {
+  chapterId: string;
+  suggestedTitle: string;
+  action: GenerationAction;
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      const saved = window.localStorage.getItem('kathaakaar-theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'light';
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem('kathaakaar-theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const [view, setView] = useState<WorkspaceView>('library');
+  const [editorHelpOpen, setEditorHelpOpen] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authModal, setAuthModal] = useState<{ tab: AuthTab; reason?: string } | null>(null);
+  const isAdmin = user?.role === 'admin';
+  const isStaff = user?.role === 'admin' || user?.role === 'writer';
+
+  const [stories, setStories] = useState<Story[]>([]);
+  const [loadingStories, setLoadingStories] = useState(true);
+  const [activeStory, setActiveStory] = useState<StoryDetail | null>(null);
+  const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
+  const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
+
+  const canManageStory = useCallback(
+    (story: Story | StoryDetail): boolean =>
+      isAdmin || (user?.role === 'writer' && Boolean(story.ownerId) && story.ownerId === user.id),
+    [isAdmin, user]
+  );
+  const canEditActiveStory = activeStory ? canManageStory(activeStory) : false;
+
+  // Top panel controls synced to active story
+  const [language, setLanguage] = useState(DEFAULT_STORY_CONFIG.language);
+  const [aiModel, setAiModel] = useState(DEFAULT_STORY_CONFIG.aiModel);
+  const [promptText, setPromptText] = useState('');
+
+  // Reader preferences, live scroll progress & SQLite restore state
+  const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPrefs());
+  const [readerScrollProgress, setReaderScrollProgress] = useState(0);
+  const [restoreRequest, setRestoreRequest] = useState<{
+    chapterId: string;
+    scrollPct: number;
+    nonce: number;
+  } | null>(null);
+  const saveProgressTimerRef = useRef<number | null>(null);
+  const suppressProgressSaveRef = useRef(false);
+
+  useEffect(() => {
+    saveReaderPrefs(readerPrefs);
+  }, [readerPrefs]);
+
+  // Generation state
+  const [generatingAction, setGeneratingAction] = useState<GenerationAction | null>(null);
+  const [continueDestination, setContinueDestination] = useState<ContinueDestination>('append');
+  const [pendingPathChoice, setPendingPathChoice] = useState<BrainstormPath | null>(null);
+  const [reorderConfirm, setReorderConfirm] = useState<{ chapterId: string; direction: 'up' | 'down' } | null>(null);
+  const [continuing, setContinuing] = useState(false);
+  const [brainstorming, setBrainstorming] = useState(false);
+  const [brainstormPaths, setBrainstormPaths] = useState<BrainstormPath[]>([]);
+  const [recentAppend, setRecentAppend] = useState<{
+    chapterId: string;
+    chapterTitle: string;
+    previousRevisionId: string | null;
+    addedWords: number;
+  } | null>(null);
+  const [recentGen, setRecentGen] = useState<RecentGenerationNotice | null>(null);
+  const [ratedRecentGeneration, setRatedRecentGeneration] = useState(false);
+  const [quickMergeTargetId, setQuickMergeTargetId] = useState('');
+  const [merging, setMerging] = useState(false);
+
+  // Modals & notices
+  const [storyModal, setStoryModal] = useState<'create' | 'edit' | null>(null);
+  const [savingStory, setSavingStory] = useState(false);
+  const [mergeSourceChapter, setMergeSourceChapter] = useState<Chapter | null>(null);
+  const [splitRequest, setSplitRequest] = useState<{
+    chapter: Chapter;
+    startLineNumber: number;
+    selectedText: string;
+    content: string;
+  } | null>(null);
+  const [splitting, setSplitting] = useState(false);
+  const [showOutline, setShowOutline] = useState(false);
+  const [showExport, setShowExport] = useState(false);
+  const [showSvgModal, setShowSvgModal] = useState(false);
+  const [showOpenRouterModal, setShowOpenRouterModal] = useState(false);
+  const [openRouterConfig, setOpenRouterConfig] = useState<OpenRouterConfigState>({
+    connected: false,
+    source: 'none',
+    maskedKey: null,
+    selectedModels: [],
+    lastSyncedAt: null,
+  });
+  const [openRouterCatalog, setOpenRouterCatalog] = useState<OpenRouterModelOption[]>([]);
+  const [insertSvgRequest, setInsertSvgRequest] = useState<{ svg: string; nonce: number } | null>(null);
+  const [confirmState, setConfirmState] = useState<
+    | { kind: 'story'; id: string; title: string }
+    | { kind: 'chapter'; id: string; title: string }
+    | null
+  >(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const [accountModalTab, setAccountModalTab] = useState<AccountModalTab | null>(null);
+  const [reactingStory, setReactingStory] = useState(false);
+  const [reactingChapter, setReactingChapter] = useState(false);
+
+  const [toast, setToast] = useState<string | null>(null);
+  const [error, setError] = useState<AppError | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === message ? null : prev));
+    }, 3200);
+  }, []);
+
+  const loadStaffResources = useCallback(async (role: AuthUser['role']) => {
+    const promptsPromise =
+      role === 'admin' || role === 'writer'
+        ? api.listPrompts().catch(() => null)
+        : Promise.resolve(null);
+    const orPromise =
+      role === 'admin' || role === 'writer'
+        ? api.getOpenRouterConfig().catch(() => null)
+        : Promise.resolve(null);
+    const catalogPromise =
+      role === 'admin' || role === 'writer'
+        ? api.listOpenRouterCatalog().catch(() => null)
+        : Promise.resolve(null);
+
+    const [promptsRes, orRes, catalogRes] = await Promise.all([promptsPromise, orPromise, catalogPromise]);
+    if (promptsRes?.prompts) {
+      setSavedPrompts(promptsRes.prompts);
+    } else {
+      setSavedPrompts([]);
+    }
+    if (orRes?.config) {
+      setOpenRouterConfig(orRes.config);
+    } else if (role !== 'admin' && role !== 'writer') {
+      setOpenRouterConfig({
+        connected: false,
+        source: 'none',
+        maskedKey: null,
+        selectedModels: [],
+        lastSyncedAt: null,
+      });
+    }
+    setOpenRouterCatalog(catalogRes?.availableModels ?? []);
+  }, []);
+
+  const loadLibrary = useCallback(async () => {
+    setLoadingStories(true);
+    try {
+      const [meRes, storiesRes] = await Promise.all([
+        api.getMe().catch(() => ({ user: null })),
+        api.listStories(),
+      ]);
+      const currentUser = meRes.user ?? null;
+      setUser(currentUser);
+      setStories(storiesRes.stories);
+      if (currentUser?.role === 'admin' || currentUser?.role === 'writer') {
+        await loadStaffResources(currentUser.role);
+      } else {
+        setSavedPrompts([]);
+        setOpenRouterConfig({
+          connected: false,
+          source: 'none',
+          maskedKey: null,
+          selectedModels: [],
+          lastSyncedAt: null,
+        });
+        setOpenRouterCatalog([]);
+      }
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Unable to load your SQLite library.',
+        code: err instanceof ApiError ? err.code : undefined,
+        retryable: true,
+        retryFn: () => void loadLibrary(),
+      });
+    } finally {
+      setLoadingStories(false);
+    }
+  }, [loadStaffResources]);
+
+  const handleOpenRouterConfigUpdated = useCallback(
+    (nextConfig: OpenRouterConfigState) => {
+      setOpenRouterConfig(nextConfig);
+      const validIds = new Set([
+        'auto',
+        ...AI_MODELS.map((m) => m.id),
+        ...nextConfig.selectedModels.map((m) => m.id),
+      ]);
+
+      setAiModel((currentModel) => {
+        if (validIds.has(currentModel)) return currentModel;
+        const fallback = DEFAULT_STORY_CONFIG.aiModel;
+        if (activeStory && isOpenRouterModelId(currentModel)) {
+          setActiveStory((prev) => (prev ? { ...prev, aiModel: fallback } : prev));
+        }
+        return fallback;
+      });
+
+      if (!nextConfig.connected) {
+        setStories((prev) =>
+          prev.map((s) =>
+            isOpenRouterModelId(s.aiModel) ? { ...s, aiModel: DEFAULT_STORY_CONFIG.aiModel } : s
+          )
+        );
+        setActiveStory((prev) =>
+          prev && isOpenRouterModelId(prev.aiModel)
+            ? { ...prev, aiModel: DEFAULT_STORY_CONFIG.aiModel }
+            : prev
+        );
+      }
+    },
+    [activeStory]
+  );
+
+  useEffect(() => {
+    void loadLibrary();
+  }, [loadLibrary]);
+
+  const refreshActiveStory = useCallback(async (storyId: string, preferredChapterId?: string | null) => {
+    const { story } = await api.getStory(storyId);
+    setActiveStory(story);
+    setLanguage(story.language);
+    setAiModel(story.aiModel);
+    setStories((prev) => {
+      const summary: Story = {
+        id: story.id,
+        title: story.title,
+        synopsis: story.synopsis,
+        coverImage: story.coverImage,
+        coverCrop: story.coverCrop,
+        genre: story.genre,
+        authorName: story.authorName,
+        authorBio: story.authorBio,
+        characterDetails: story.characterDetails,
+        settingAtmosphere: story.settingAtmosphere,
+        targetAudience: story.targetAudience,
+        writingStyle: story.writingStyle,
+        storyLength: story.storyLength,
+        language: story.language,
+        aiModel: story.aiModel,
+        accessTier: story.accessTier,
+        ownerId: story.ownerId,
+        isPublished: story.isPublished,
+        freeChapterCount: story.freeChapterCount,
+        chapterCount: story.chapterCount,
+        totalWords: story.totalWords,
+        viewCount: story.viewCount,
+        likeCount: story.likeCount,
+        dislikeCount: story.dislikeCount,
+        userReaction: story.userReaction,
+        createdAt: story.createdAt,
+        updatedAt: story.updatedAt,
+      };
+      const exists = prev.some((s) => s.id === summary.id);
+      return exists ? prev.map((s) => (s.id === summary.id ? summary : s)) : [summary, ...prev];
+    });
+
+    if (preferredChapterId && story.chapters.some((c) => c.id === preferredChapterId)) {
+      setActiveChapterId(preferredChapterId);
+    } else if (story.chapters.length > 0) {
+      setActiveChapterId(story.chapters[0].id);
+    } else {
+      setActiveChapterId(null);
+    }
+    return story;
+  }, []);
+
+  const applyStoryStats = useCallback((storyId: string, stats: EngagementStats) => {
+    setActiveStory((prev) =>
+      prev && prev.id === storyId
+        ? {
+            ...prev,
+            viewCount: stats.views,
+            likeCount: stats.likes,
+            dislikeCount: stats.dislikes,
+            userReaction: stats.userReaction,
+          }
+        : prev
+    );
+    setStories((prev) =>
+      prev.map((s) =>
+        s.id === storyId
+          ? {
+              ...s,
+              viewCount: stats.views,
+              likeCount: stats.likes,
+              dislikeCount: stats.dislikes,
+              userReaction: stats.userReaction,
+            }
+          : s
+      )
+    );
+  }, []);
+
+  const applyChapterStats = useCallback((chapterId: string, stats: EngagementStats) => {
+    setActiveStory((prev) =>
+      prev
+        ? {
+            ...prev,
+            chapters: prev.chapters.map((c) =>
+              c.id === chapterId
+                ? {
+                    ...c,
+                    viewCount: stats.views,
+                    likeCount: stats.likes,
+                    dislikeCount: stats.dislikes,
+                    userReaction: stats.userReaction,
+                  }
+                : c
+            ),
+          }
+        : prev
+    );
+  }, []);
+
+  const handleReactToStory = async (reaction: ReactionType) => {
+    if (!activeStory || reactingStory) return;
+    setReactingStory(true);
+    try {
+      const res = await api.reactToStory(activeStory.id, reaction);
+      applyStoryStats(activeStory.id, res.stats);
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not update story reaction.',
+        retryable: false,
+      });
+    } finally {
+      setReactingStory(false);
+    }
+  };
+
+  const handleReactToChapter = async (chapterId: string, reaction: ReactionType) => {
+    if (reactingChapter) return;
+    setReactingChapter(true);
+    try {
+      const res = await api.reactToChapter(chapterId, reaction);
+      applyChapterStats(chapterId, res.stats);
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not update chapter reaction.',
+        retryable: false,
+      });
+    } finally {
+      setReactingChapter(false);
+    }
+  };
+
+  const handleOpenStory = async (storyId: string) => {
+    setError(null);
+    setRecentGen(null);
+    try {
+      const [{ story }, progressRes] = await Promise.all([
+        api.getStory(storyId),
+        api.getReadingProgress(storyId).catch(() => ({ progress: null })),
+      ]);
+
+      setActiveStory(story);
+      setLanguage(story.language);
+      setAiModel(story.aiModel);
+
+      // Record a unique story view in the background (deduped by credentials+IP or IP)
+      void api
+        .recordStoryView(storyId)
+        .then((res) => applyStoryStats(storyId, res.stats))
+        .catch(() => {
+          // non-critical telemetry
+        });
+
+      const saved = progressRes?.progress ?? null;
+      const savedChapterExists =
+        saved?.chapterId && story.chapters.some((c) => c.id === saved.chapterId);
+      const targetChapterId = savedChapterExists
+        ? saved!.chapterId!
+        : story.chapters[0]?.id ?? null;
+
+      setActiveChapterId(targetChapterId);
+
+      if (savedChapterExists && targetChapterId && saved!.scrollPct > 0) {
+        suppressProgressSaveRef.current = true;
+        setRestoreRequest({
+          chapterId: targetChapterId,
+          scrollPct: saved!.scrollPct,
+          nonce: Date.now(),
+        });
+      } else {
+        setRestoreRequest(null);
+      }
+
+      setView('reader');
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Failed to open story.',
+        retryable: true,
+        retryFn: () => void handleOpenStory(storyId),
+      });
+    }
+  };
+
+  const handleAuthenticated = async (nextUser: AuthUser) => {
+    setUser(nextUser);
+    setAuthModal(null);
+    setError(null);
+    if (nextUser.role === 'admin' || nextUser.role === 'writer') {
+      await loadStaffResources(nextUser.role);
+      const label =
+        nextUser.role === 'admin'
+          ? 'Admin'
+          : nextUser.displayName?.trim() || nextUser.username || 'Writer';
+      showToast(`Signed in as ${label}.`);
+    } else {
+      setSavedPrompts([]);
+      setOpenRouterConfig({
+        connected: false,
+        source: 'none',
+        maskedKey: null,
+        selectedModels: [],
+        lastSyncedAt: null,
+      });
+      showToast(`Signed in as ${nextUser.email || 'Reader'}.`);
+    }
+    // Reload library so userReaction reflects the signed-in user's credentials+IP state
+    void api
+      .listStories()
+      .then((res) => setStories(res.stories))
+      .catch(() => {
+        // non-fatal refresh
+      });
+    if (activeStory) {
+      const refreshed = await refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
+      const canEditNext =
+        nextUser.role === 'admin' ||
+        (nextUser.role === 'writer' &&
+          Boolean(refreshed?.ownerId) &&
+          refreshed?.ownerId === nextUser.id);
+      if (view === 'editor' && !canEditNext) {
+        setView('reader');
+      }
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // ignore network errors on logout cleanup
+    }
+    setUser(null);
+    setAccountModalTab(null);
+    setSavedPrompts([]);
+    setOpenRouterConfig({
+      connected: false,
+      source: 'none',
+      maskedKey: null,
+      selectedModels: [],
+      lastSyncedAt: null,
+    });
+    setOpenRouterCatalog([]);
+    setStoryModal(null);
+    setShowOpenRouterModal(false);
+    setShowOutline(false);
+    setShowSvgModal(false);
+    setMergeSourceChapter(null);
+    if (view === 'editor') {
+      setView(activeStory ? 'reader' : 'library');
+    }
+    void api
+      .listStories()
+      .then((res) => setStories(res.stories))
+      .catch(() => {
+        // non-fatal refresh
+      });
+    if (activeStory) {
+      await refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
+    }
+    showToast('Signed out.');
+  };
+
+  // Persist reading position to SQLite (debounced on scroll, immediate on chapter switch)
+  const persistReadingProgress = useCallback(
+    (storyId: string, chapterId: string | null, scrollPct: number, immediate = false) => {
+      if (saveProgressTimerRef.current !== null) {
+        window.clearTimeout(saveProgressTimerRef.current);
+        saveProgressTimerRef.current = null;
+      }
+      const clamped = Math.max(0, Math.min(100, Math.round(scrollPct * 10) / 10));
+      const run = () => {
+        void api.saveReadingProgress(storyId, chapterId, clamped).catch(() => {
+          // non-critical session tracking
+        });
+      };
+      if (immediate) {
+        run();
+      } else {
+        saveProgressTimerRef.current = window.setTimeout(run, 650);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (saveProgressTimerRef.current !== null) {
+        window.clearTimeout(saveProgressTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleReaderScrollProgress = useCallback(
+    (pct: number) => {
+      setReaderScrollProgress(pct);
+      if (suppressProgressSaveRef.current) return;
+      if (view === 'reader' && activeStory && activeChapterId) {
+        persistReadingProgress(activeStory.id, activeChapterId, pct, false);
+      }
+    },
+    [view, activeStory, activeChapterId, persistReadingProgress]
+  );
+
+  const handleReaderSelectChapter = useCallback(
+    (chapterId: string) => {
+      setRestoreRequest(null);
+      setActiveChapterId(chapterId);
+      setBrainstormPaths([]);
+      if (activeStory) {
+        persistReadingProgress(activeStory.id, chapterId, 0, true);
+      }
+    },
+    [activeStory, persistReadingProgress]
+  );
+
+  const handleRestoreApplied = useCallback(() => {
+    window.setTimeout(() => {
+      suppressProgressSaveRef.current = false;
+    }, 150);
+  }, []);
+
+  const handleSaveStoryModal = async (payload: StoryPayload) => {
+    setSavingStory(true);
+    setError(null);
+    try {
+      if (storyModal === 'create') {
+        const { story } = await api.createStory(payload);
+        setStoryModal(null);
+        await refreshActiveStory(story.id);
+        setView('reader');
+        showToast(`Created "${story.title}" in SQLite.`);
+      } else if (storyModal === 'edit' && activeStory) {
+        await api.updateStory(activeStory.id, payload);
+        setStoryModal(null);
+        await refreshActiveStory(activeStory.id, activeChapterId);
+        showToast('Story context options saved.');
+      }
+    } catch (err) {
+      throw err instanceof Error ? err : new Error('Could not save story settings.');
+    } finally {
+      setSavingStory(false);
+    }
+  };
+
+  const handleDeleteStory = (storyId: string, title: string) => {
+    setConfirmState({ kind: 'story', id: storyId, title });
+  };
+
+  const executeConfirmedDelete = async () => {
+    if (!confirmState) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      if (confirmState.kind === 'story') {
+        await api.deleteStory(confirmState.id);
+        setStories((prev) => prev.filter((s) => s.id !== confirmState.id));
+        if (activeStory?.id === confirmState.id) {
+          setActiveStory(null);
+          setActiveChapterId(null);
+          setRecentAppend(null);
+          setRecentGen(null);
+          setBrainstormPaths([]);
+          setView('library');
+        }
+        showToast(`Deleted "${confirmState.title}".`);
+      } else if (confirmState.kind === 'chapter' && activeStory) {
+        await api.deleteChapter(confirmState.id);
+        if (recentGen?.chapterId === confirmState.id) setRecentGen(null);
+        if (recentAppend?.chapterId === confirmState.id) setRecentAppend(null);
+        await refreshActiveStory(
+          activeStory.id,
+          activeChapterId === confirmState.id ? null : activeChapterId
+        );
+        showToast(`Deleted "${confirmState.title}".`);
+      }
+      setConfirmState(null);
+    } catch (err) {
+      setError({
+        message:
+          err instanceof Error
+            ? err.message
+            : `Failed to delete ${confirmState.kind}.`,
+        retryable: false,
+      });
+      setConfirmState(null);
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleUpdateQuickStoryOption = async (patch: {
+    targetAudience?: TargetAudience;
+    writingStyle?: WritingStyle;
+    storyLength?: StoryLength;
+    language?: string;
+    aiModel?: string;
+    accessTier?: AccessTier;
+  }) => {
+    if (!activeStory) return;
+    try {
+      const { story: updated } = await api.updateStory(activeStory.id, patch);
+      setActiveStory(updated);
+      setStories((prev) =>
+        prev.map((s) =>
+          s.id === activeStory.id
+            ? {
+                ...s,
+                ...patch,
+                accessTier: updated.accessTier,
+                freeChapterCount: updated.freeChapterCount,
+                updatedAt: updated.updatedAt,
+              }
+            : s
+        )
+      );
+      if (patch.accessTier) {
+        const freeCount = getFreeChapterCount(patch.accessTier, updated.chapters.length);
+        const msg =
+          patch.accessTier === 'freemium'
+            ? `Marked Freemium: first ${freeCount} of ${updated.chapters.length} chapters free.`
+            : patch.accessTier === 'premium'
+            ? 'Marked Premium: sign-in required to read.'
+            : 'Marked Free: all chapters open to everyone.';
+        showToast(msg);
+      }
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not save option.',
+        retryable: false,
+      });
+    }
+  };
+
+  const handleLoadSavedPrompt = async (prompt: SavedPrompt) => {
+    setPromptText(prompt.promptText);
+    try {
+      const { prompt: updated } = await api.touchPrompt(prompt.id);
+      setSavedPrompts((prev) => [updated, ...prev.filter((p) => p.id !== updated.id)]);
+    } catch {
+      // non-critical
+    }
+  };
+
+  const handleSavePrompt = async () => {
+    const trimmed = promptText.trim();
+    if (trimmed.length < 3) return;
+    try {
+      const { prompt } = await api.savePrompt({ promptText: trimmed, mode: 'chapter' });
+      setSavedPrompts((prev) => [prompt, ...prev.filter((p) => p.id !== prompt.id)]);
+      showToast('Prompt saved for reuse.');
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not save prompt.',
+        retryable: false,
+      });
+    }
+  };
+
+  const handleGenerate = async (action: GenerationAction) => {
+    if (!activeStory) return;
+    const trimmedPrompt = promptText.trim();
+    if (trimmedPrompt.length < 3) {
+      setError({
+        message: 'Enter a short prompt describing what should happen next.',
+        retryable: false,
+      });
+      return;
+    }
+
+    setError(null);
+    setGeneratingAction(action);
+    try {
+      const result = await api.generateStory({
+        storyId: activeStory.id,
+        prompt: trimmedPrompt,
+        action,
+        language,
+        model: aiModel,
+        savePromptToLibrary: true,
+      });
+
+      setActiveStory(result.story);
+      setActiveChapterId(result.chapter.id);
+      setStories((prev) =>
+        prev.map((s) =>
+          s.id === result.story.id
+            ? {
+                ...s,
+                chapterCount: result.story.chapterCount,
+                totalWords: result.story.totalWords,
+                updatedAt: result.story.updatedAt,
+              }
+            : s
+        )
+      );
+
+      if (result.savedPrompt) {
+        const sp = result.savedPrompt;
+        setSavedPrompts((prev) => [sp, ...prev.filter((p) => p.id !== sp.id)]);
+      }
+
+      const otherChapters = result.story.chapters.filter((c) => c.id !== result.chapter.id);
+      setQuickMergeTargetId(otherChapters[otherChapters.length - 1]?.id ?? '');
+      setRecentGen({
+        chapterId: result.chapter.id,
+        suggestedTitle: result.suggestedTitle,
+        action,
+      });
+      setRatedRecentGeneration(false);
+      showToast(`Auto-saved as "${result.suggestedTitle}".`);
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Generation failed. Please retry.',
+        code: err instanceof ApiError ? err.code : undefined,
+        retryable: err instanceof ApiError ? err.retryable : true,
+        retryFn: () => void handleGenerate(action),
+      });
+    } finally {
+      setGeneratingAction(null);
+    }
+  };
+
+  const handleConfirmSplit = async (title: string) => {
+    if (!activeStory || !splitRequest) return;
+    setSplitting(true);
+    setError(null);
+    try {
+      const result = await api.splitChapter(splitRequest.chapter.id, {
+        title,
+        startLineNumber: splitRequest.startLineNumber,
+        content: splitRequest.content,
+      });
+      await refreshActiveStory(activeStory.id, result.newChapter.id);
+      setSplitRequest(null);
+      showToast(`Split chapter created as "${result.newChapter.title}".`);
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not split chapter.',
+        retryable: false,
+      });
+    } finally {
+      setSplitting(false);
+    }
+  };
+
+  const handleConfirmMerge = async (sourceId: string, targetId: string, deleteSource = true) => {
+    if (!activeStory) return;
+    setMerging(true);
+    setError(null);
+    try {
+      await api.mergeChapter(sourceId, targetId, deleteSource);
+      await refreshActiveStory(activeStory.id, targetId);
+      setMergeSourceChapter(null);
+      setRecentGen(null);
+      showToast('Merged content into the selected chapter.');
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not merge chapters.',
+        retryable: false,
+      });
+    } finally {
+      setMerging(false);
+    }
+  };
+
+  const handleAddBlankChapter = async () => {
+    if (!activeStory) return;
+    try {
+      const { chapter } = await api.createChapter(activeStory.id, {
+        title: `Untitled Chapter ${activeStory.chapters.length + 1}`,
+        content: '',
+        kind: 'chapter',
+      });
+      await refreshActiveStory(activeStory.id, chapter.id);
+      setView('editor');
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not create blank chapter.',
+        retryable: false,
+      });
+    }
+  };
+
+  const handleDeleteChapter = (chapterId: string, title: string) => {
+    if (!activeStory) return;
+    setConfirmState({ kind: 'chapter', id: chapterId, title });
+  };
+
+  const handleMoveChapter = async (chapterId: string, direction: 'up' | 'down') => {
+    if (!activeStory) return;
+    const ids = activeStory.chapters.map((c) => c.id);
+    const idx = ids.indexOf(chapterId);
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (idx === -1 || swapIdx < 0 || swapIdx >= ids.length) return;
+    const nextIds = [...ids];
+    [nextIds[idx], nextIds[swapIdx]] = [nextIds[swapIdx], nextIds[idx]];
+
+    setReorderConfirm({ chapterId, direction });
+  };
+
+  const confirmMoveChapter = async () => {
+    if (!activeStory || !reorderConfirm) return;
+    const { chapterId, direction } = reorderConfirm;
+    const ids = activeStory.chapters.map((c) => c.id);
+    const idx = ids.indexOf(chapterId);
+    const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+    if (idx === -1 || swapIdx < 0 || swapIdx >= ids.length) {
+      setReorderConfirm(null);
+      return;
+    }
+    const nextIds = [...ids];
+    [nextIds[idx], nextIds[swapIdx]] = [nextIds[swapIdx], nextIds[idx]];
+    try {
+      const { chapters } = await api.reorderChapters(activeStory.id, nextIds);
+      setActiveStory((prev) => (prev ? { ...prev, chapters } : prev));
+      setReorderConfirm(null);
+      showToast('Chapter order updated and outline synchronized.');
+    } catch (err) {
+      setReorderConfirm(null);
+      setError({
+        message: err instanceof Error ? err.message : 'Could not reorder chapters.',
+        retryable: false,
+      });
+    }
+  };
+
+  const handleChapterUpdated = useCallback((updated: Chapter) => {
+    setActiveStory((prev) => {
+      if (!prev) return prev;
+      const chapters = prev.chapters.map((c) => (c.id === updated.id ? updated : c));
+      const totalWords = chapters.reduce((sum, c) => sum + c.wordCount, 0);
+      return { ...prev, chapters, totalWords, updatedAt: updated.updatedAt };
+    });
+    setStories((prev) =>
+      prev.map((s) =>
+        s.id === updated.storyId
+          ? {
+              ...s,
+              updatedAt: updated.updatedAt,
+            }
+          : s
+      )
+    );
+  }, []);
+
+  const activeChapter =
+    activeStory?.chapters.find((c) => c.id === activeChapterId) ?? activeStory?.chapters[0] ?? null;
+
+  const activeChapterIndex =
+    activeStory && activeChapter
+      ? activeStory.chapters.findIndex((c) => c.id === activeChapter.id)
+      : -1;
+  const prevChapter =
+    activeStory && activeChapterIndex > 0 ? activeStory.chapters[activeChapterIndex - 1] : null;
+  const nextChapter =
+    activeStory && activeChapterIndex >= 0 && activeChapterIndex < activeStory.chapters.length - 1
+      ? activeStory.chapters[activeChapterIndex + 1]
+      : null;
+
+  const firstChapter = activeStory && activeStory.chapters.length > 0 ? activeStory.chapters[0] : null;
+  const lastChapter =
+    activeStory && activeStory.chapters.length > 0
+      ? activeStory.chapters[activeStory.chapters.length - 1]
+      : null;
+
+  const readAloud = useReadAloud(
+    view === 'reader' && activeChapter && !activeChapter.isLocked ? activeChapter.id : null,
+    activeChapter?.title ?? '',
+    activeChapter?.isLocked ? '' : activeChapter?.content ?? '',
+    language
+  );
+
+  // Stop speech when leaving Reader mode
+  useEffect(() => {
+    if (view !== 'reader') {
+      readAloud.stop();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
+
+  // Record a unique chapter view whenever an unlocked chapter is opened in Reader mode
+  const activeChapterUnlockedId =
+    view === 'reader' && activeChapter && !activeChapter.isLocked ? activeChapter.id : null;
+  useEffect(() => {
+    if (!activeChapterUnlockedId) return;
+    let cancelled = false;
+    void api
+      .recordChapterView(activeChapterUnlockedId)
+      .then((res) => {
+        if (!cancelled) applyChapterStats(activeChapterUnlockedId, res.stats);
+      })
+      .catch(() => {
+        // non-critical telemetry
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChapterUnlockedId, user?.id, applyChapterStats]);
+
+  const handleInsertSvgFromModal = async (svg: string) => {
+    if (!activeChapter) return;
+    if (view === 'editor') {
+      setInsertSvgRequest({ svg, nonce: Date.now() });
+      showToast('Inserted SVG illustration plate.');
+      return;
+    }
+    // In reader view append plate cleanly and persist
+    const nextContent = `${activeChapter.content.trimEnd()}\n\n\`\`\`svg\n${svg}\n\`\`\`\n`;
+    try {
+      const { chapter } = await api.updateChapter(activeChapter.id, {
+        content: nextContent,
+        saveRevisionNote: 'Embedded SVG illustration plate',
+      });
+      handleChapterUpdated(chapter);
+      showToast('Embedded SVG plate into chapter.');
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not embed SVG plate.',
+        retryable: false,
+      });
+    }
+  };
+
+  const handleContinueStory = async (
+    overrideDirection?: string,
+    destinationOverride?: ContinueDestination
+  ) => {
+    if (!activeStory) return;
+    const direction = (overrideDirection ?? promptText).trim();
+    if (direction.length < 3) {
+      setError({
+        message: 'Enter a continuation prompt before using Continue Story.',
+        retryable: false,
+      });
+      return;
+    }
+    const targetChapterId = activeChapter?.id;
+    const destination = destinationOverride ?? 'append';
+
+    setError(null);
+    setContinuing(true);
+    setRecentGen(null);
+    setRecentAppend(null);
+    setBrainstormPaths([]);
+
+    try {
+      const result = await api.continueStory({
+        storyId: activeStory.id,
+        chapterId: targetChapterId,
+        destination,
+        direction,
+        language,
+        model: aiModel,
+        savePromptToLibrary: direction.length >= 3,
+      });
+
+      setActiveStory(result.story);
+      setActiveChapterId(result.chapter.id);
+      setStories((prev) =>
+        prev.map((s) =>
+          s.id === result.story.id
+            ? {
+                ...s,
+                chapterCount: result.story.chapterCount,
+                totalWords: result.story.totalWords,
+                updatedAt: result.story.updatedAt,
+              }
+            : s
+        )
+      );
+
+      if (result.savedPrompt) {
+        const sp = result.savedPrompt;
+        setSavedPrompts((prev) => [sp, ...prev.filter((p) => p.id !== sp.id)]);
+      }
+
+      if (result.mode === 'append') {
+        const addedWords = countWords(result.appendedText ?? '');
+        setRecentAppend({
+          chapterId: result.chapter.id,
+          chapterTitle: result.chapter.title,
+          previousRevisionId: result.previousRevisionId ?? null,
+          addedWords,
+        });
+        showToast(`Continued "${result.chapter.title}" (+${addedWords} words).`);
+      } else {
+        const others = result.story.chapters.filter((c) => c.id !== result.chapter.id);
+        setQuickMergeTargetId(others[others.length - 1]?.id ?? '');
+        setRecentGen({
+          chapterId: result.chapter.id,
+          suggestedTitle: result.suggestedTitle,
+          action: 'chapter',
+        });
+        setRatedRecentGeneration(false);
+        showToast(`Continued into "${result.suggestedTitle}".`);
+      }
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not continue the story. Please retry.',
+        code: err instanceof ApiError ? err.code : undefined,
+        retryable: err instanceof ApiError ? err.retryable : true,
+        retryFn: () => void handleContinueStory(overrideDirection, destinationOverride),
+      });
+    } finally {
+      setContinuing(false);
+    }
+  };
+
+  const handleUndoAppend = async () => {
+    if (!recentAppend || !recentAppend.previousRevisionId) return;
+    try {
+      const { chapter: restored } = await api.restoreRevision(
+        recentAppend.chapterId,
+        recentAppend.previousRevisionId
+      );
+      handleChapterUpdated(restored);
+      setRecentAppend(null);
+      showToast('Reverted the last continuation append.');
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not undo append.',
+        retryable: false,
+      });
+    }
+  };
+
+  const handleBrainstormPaths = async () => {
+    if (!activeStory) return;
+    setError(null);
+    setBrainstorming(true);
+    try {
+      const res = await api.brainstormPaths({
+        storyId: activeStory.id,
+        chapterId: activeChapter?.id,
+        language,
+        model: aiModel,
+      });
+      setBrainstormPaths(res.paths);
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not brainstorm next paths.',
+        code: err instanceof ApiError ? err.code : undefined,
+        retryable: err instanceof ApiError ? err.retryable : true,
+        retryFn: () => void handleBrainstormPaths(),
+      });
+    } finally {
+      setBrainstorming(false);
+    }
+  };
+
+  const handleOutlineDraftCreated = (
+    chapter: Chapter,
+    refreshedStory: StoryDetail,
+    navigation: 'preview' | 'stay'
+  ) => {
+    setActiveStory(refreshedStory);
+    setActiveChapterId(chapter.id);
+    setStories((prev) =>
+      prev.map((s) =>
+        s.id === refreshedStory.id
+          ? {
+              ...s,
+              chapterCount: refreshedStory.chapterCount,
+              totalWords: refreshedStory.totalWords,
+              updatedAt: refreshedStory.updatedAt,
+            }
+          : s
+      )
+    );
+    if (navigation === 'preview') {
+      setShowOutline(false);
+      setView('reader');
+    }
+    showToast(`Drafted "${chapter.title}" from outline.`);
+  };
+
+  const mergeCandidates =
+    activeStory && recentGen
+      ? activeStory.chapters.filter((c) => c.id !== recentGen.chapterId)
+      : [];
+
+  const hasWorkspace = Boolean(activeStory && (view === 'editor' || view === 'reader'));
+
+  return (
+    <div
+      className={`flex min-h-screen flex-col bg-[#F8F9FA] text-slate-900 dark:bg-[#0B0F14] dark:text-[#E5E9F0] ${
+        hasWorkspace ? 'lg:h-screen lg:min-h-0 lg:overflow-hidden' : ''
+      }`}
+    >
+      <div className={`no-print flex min-h-screen flex-col ${hasWorkspace ? 'lg:h-full lg:min-h-0' : ''}`}>
+        <TopControlBar
+          view={view}
+          onChangeView={(nextView) => {
+            if (nextView === 'editor' && !canEditActiveStory) {
+              setAuthModal({
+                tab: 'writer',
+                reason: user?.role === 'writer'
+                  ? 'You can only edit stories you created. Sign in as the author or admin.'
+                  : 'Sign in on the Writers tab to edit your stories.',
+              });
+              return;
+            }
+            setView(nextView);
+          }}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+          onOpenNewStory={() => setStoryModal('create')}
+          activeStory={activeStory}
+          openRouterConnected={openRouterConfig.connected}
+          openRouterActiveCount={openRouterConfig.selectedModels.length}
+          onOpenOpenRouter={() => setShowOpenRouterModal(true)}
+          promptText={promptText}
+          onPromptTextChange={setPromptText}
+          savedPrompts={savedPrompts}
+          onLoadSavedPrompt={(p) => void handleLoadSavedPrompt(p)}
+          onSavePrompt={() => void handleSavePrompt()}
+          user={user}
+          isAdmin={isAdmin}
+          canCreateStory={isStaff}
+          canEditActiveStory={canEditActiveStory}
+          onOpenAuth={() => setAuthModal({ tab: 'reader' })}
+          onOpenAccountModal={(tab) => setAccountModalTab(tab)}
+          onLogout={() => void handleLogout()}
+          onOpenFullStorySettings={() => setStoryModal('edit')}
+          onOpenOutline={() => setShowOutline(true)}
+          onOpenExport={() => setShowExport(true)}
+          onOpenEditorHelp={() => setEditorHelpOpen(true)}
+          continueDestination={continueDestination}
+          onContinueDestinationChange={setContinueDestination}
+          onContinueStory={() => void handleContinueStory()}
+          continuing={continuing}
+          onBrainstormPaths={() => void handleBrainstormPaths()}
+          brainstorming={brainstorming}
+          generatingAction={generatingAction}
+          onGenerate={(action) => void handleGenerate(action)}
+          activeChapterTitle={activeChapter?.title ?? null}
+          readerDock={
+            activeStory && view === 'reader' ? (
+              <ReaderDock
+                prefs={readerPrefs}
+                onChangePrefs={setReaderPrefs}
+                readAloudSupported={readAloud.supported && !activeChapter?.isLocked}
+                readAloudStatus={readAloud.status}
+                readAloudRate={readAloud.rate}
+                onToggleReadAloud={readAloud.togglePlayPause}
+                onStopReadAloud={readAloud.stop}
+                onCycleRate={readAloud.cycleRate}
+                canPrev={Boolean(prevChapter)}
+                canNext={Boolean(nextChapter)}
+                onFirstChapter={() => {
+                  if (firstChapter && firstChapter.id !== activeChapter?.id) {
+                    handleReaderSelectChapter(firstChapter.id);
+                  }
+                }}
+                onPrevChapter={() => {
+                  if (prevChapter) handleReaderSelectChapter(prevChapter.id);
+                }}
+                onNextChapter={() => {
+                  if (nextChapter) handleReaderSelectChapter(nextChapter.id);
+                }}
+                onLastChapter={() => {
+                  if (lastChapter && lastChapter.id !== activeChapter?.id) {
+                    handleReaderSelectChapter(lastChapter.id);
+                  }
+                }}
+                chapterLabel={
+                  activeChapter && activeStory.chapters.length > 0
+                    ? `Ch ${activeChapter.chapterOrder} / ${activeStory.chapters.length}`
+                    : '—'
+                }
+                scrollProgress={readerScrollProgress}
+              />
+            ) : undefined
+          }
+        />
+
+        {error && (
+          <div className="mx-auto w-full max-w-7xl px-4 pt-3 lg:px-6">
+            <ErrorBanner
+              message={error.message}
+              code={error.code}
+              retryable={error.retryable}
+              onRetry={error.retryFn}
+              onDismiss={() => setError(null)}
+            />
+          </div>
+        )}
+
+        {view === 'library' || !activeStory ? (
+          <main className="flex-1">
+            <LibraryView
+              stories={stories}
+              loading={loadingStories}
+              canCreateStory={isStaff}
+              canManageStory={canManageStory}
+              isAuthenticated={Boolean(user)}
+              onOpenStory={(id) => void handleOpenStory(id)}
+              onCreateNew={() => setStoryModal('create')}
+              onDeleteStory={(id, title) => void handleDeleteStory(id, title)}
+            />
+          </main>
+        ) : (
+          <main
+            className={`flex flex-1 flex-col lg:min-h-0 lg:flex-1 lg:flex-row lg:overflow-hidden ${
+              view === 'reader' ? 'lg:overflow-hidden' : ''
+            }`}
+          >
+            <ChapterSidebar
+              story={activeStory}
+              stories={stories}
+              mode={view === 'reader' || !canEditActiveStory ? 'reader' : 'editor'}
+              activeChapterId={activeChapter?.id ?? null}
+              onOpenStory={(id) => void handleOpenStory(id)}
+              onReactToStory={(r) => void handleReactToStory(r)}
+              reactingStory={reactingStory}
+              onSelectChapter={(id) => {
+                if (view === 'reader') {
+                  handleReaderSelectChapter(id);
+                } else {
+                  setActiveChapterId(id);
+                  setBrainstormPaths([]);
+                }
+              }}
+              onAddBlankChapter={() => void handleAddBlankChapter()}
+              onDeleteChapter={(id, title) => void handleDeleteChapter(id, title)}
+              onMoveChapter={(id, dir) => void handleMoveChapter(id, dir)}
+              onOpenMergeDialog={(ch) => setMergeSourceChapter(ch)}
+            />
+
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {/* Brainstormed 3 Next Paths Picker (Editor mode only) */}
+              {view === 'editor' && brainstormPaths.length > 0 && (
+                <div className="border-b border-slate-200 bg-white px-4 py-4 lg:px-6 dark:border-slate-800 dark:bg-[#10151C]">
+                  <div className="mb-3 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      <Compass className="h-4 w-4 text-teal-700 dark:text-teal-400" />
+                      Choose where to continue from {activeChapter ? `“${activeChapter.title}”` : 'here'}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setBrainstormPaths([])}
+                      aria-label="Close suggested paths"
+                      className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <div className="grid gap-3 md:grid-cols-3">
+                    {brainstormPaths.map((p, idx) => (
+                      <div
+                        key={idx}
+                        className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-[#141A23]"
+                      >
+                        <div>
+                          <div className="text-[11px] font-medium text-teal-800 dark:text-teal-400">
+                            {p.tone}
+                          </div>
+                          <h4 className="mt-1 font-display text-sm font-semibold text-slate-900 dark:text-slate-50">
+                            {p.title}
+                          </h4>
+                          <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                            {p.summary}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={continuing}
+                          onClick={() => {
+                            setPromptText(p.prompt);
+                            setPendingPathChoice(p);
+                          }}
+                          className="mt-3 w-full rounded bg-teal-800 px-3 py-1.5 text-xs font-medium text-white hover:bg-teal-900 disabled:opacity-50 dark:bg-teal-600 dark:hover:bg-teal-500"
+                        >
+                          Use this path
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Post-Continue Append Banner with instant Undo (Editor mode only) */}
+              {view === 'editor' && recentAppend && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-teal-700/25 bg-teal-50/70 px-4 py-2.5 text-xs text-teal-950 lg:px-6 dark:border-teal-500/30 dark:bg-teal-950/35 dark:text-teal-100">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+                    <span>
+                      Continued seamlessly at the end of <strong>“{recentAppend.chapterTitle}”</strong> (+{recentAppend.addedWords} words saved).
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {recentAppend.previousRevisionId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUndoAppend()}
+                        className="inline-flex items-center gap-1 rounded border border-teal-700/30 bg-white px-2.5 py-1 font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-500/40 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-900/60"
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                        Undo Append
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setRecentAppend(null)}
+                      aria-label="Dismiss continuation notice"
+                      className="rounded p-1 text-teal-800 hover:bg-teal-100 dark:text-teal-300 dark:hover:bg-teal-900/60"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Post-Generation Auto-Save + Merge Content into Chapter Banner (Editor mode only) */}
+              {view === 'editor' && recentGen && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-teal-700/25 bg-teal-50/70 px-4 py-2.5 text-xs text-teal-950 lg:px-6 dark:border-teal-500/30 dark:bg-teal-950/35 dark:text-teal-100">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-teal-700 dark:text-teal-400" />
+                    <span>
+                      Auto-saved new {recentGen.action.replace('_', ' ')} as{' '}
+                      <strong>“{recentGen.suggestedTitle}”</strong>.
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!ratedRecentGeneration && activeStory && (
+                      <>
+                        <span className="text-teal-900 dark:text-teal-200">Was this draft useful?</span>
+                        {(['good', 'bad'] as const).map((rating) => (
+                          <button
+                            key={rating}
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await api.rateGeneration({
+                                  chapterId: recentGen.chapterId,
+                                  model: activeStory.aiModel,
+                                  rating,
+                                });
+                                setRatedRecentGeneration(true);
+                                showToast(rating === 'good' ? 'Thanks — model rated useful.' : 'Thanks — model feedback saved.');
+                              } catch {
+                                showToast('Could not save model feedback.');
+                              }
+                            }}
+                            className="rounded border border-teal-700/30 px-2 py-1 text-xs capitalize hover:bg-teal-100 dark:border-teal-500/40 dark:hover:bg-teal-900"
+                          >
+                            {rating}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {mergeCandidates.length > 0 && (
+                      <>
+                        <label htmlFor="quick-merge-select" className="text-teal-900 dark:text-teal-200">
+                          Merge content into chapter:
+                        </label>
+                        <select
+                          id="quick-merge-select"
+                          value={quickMergeTargetId}
+                          onChange={(e) => setQuickMergeTargetId(e.target.value)}
+                          className="rounded border border-teal-700/30 bg-white px-2 py-1 text-xs text-slate-900 dark:border-teal-500/40 dark:bg-slate-900 dark:text-slate-100"
+                        >
+                          {mergeCandidates.map((ch) => (
+                            <option key={ch.id} value={ch.id}>
+                              Ch {String(ch.chapterOrder).padStart(2, '0')} — {ch.title}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!quickMergeTargetId || merging}
+                          onClick={() => void handleConfirmMerge(recentGen.chapterId, quickMergeTargetId, true)}
+                          className="inline-flex items-center gap-1 rounded bg-teal-800 px-3 py-1 font-medium text-white hover:bg-teal-900 disabled:opacity-50 whitespace-nowrap dark:bg-teal-600 dark:hover:bg-teal-500"
+                        >
+                          <GitMerge className="h-3.5 w-3.5" />
+                          {merging ? 'Merging…' : 'Merge'}
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setRecentGen(null)}
+                      aria-label="Keep as new chapter"
+                      className="rounded p-1 text-teal-800 hover:bg-teal-100 dark:text-teal-300 dark:hover:bg-teal-900/60"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {!activeChapter ? (
+                <div className="flex flex-1 flex-col items-center justify-center px-6 py-20 text-center">
+                  <BookOpen className="h-8 w-8 text-slate-400 dark:text-slate-500" />
+                  <h2 className="mt-4 font-display text-2xl font-semibold text-slate-900 dark:text-slate-100">
+                    Begin “{activeStory.title}”
+                  </h2>
+                  <p className="mt-2 max-w-md text-sm text-slate-600 dark:text-slate-400">
+                    {view === 'reader'
+                      ? 'This story does not have any chapters yet. Switch to Editor mode when you are ready to write.'
+                      : 'Write a prompt in the top panel and select Generate Chapter, or open a blank chapter to draft directly in Monaco Editor.'}
+                  </p>
+                  {view === 'editor' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAddBlankChapter()}
+                      className="mt-6 rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Create blank chapter
+                    </button>
+                  )}
+                </div>
+              ) : view === 'editor' && canEditActiveStory ? (
+                <MonacoChapterEditor
+                  story={activeStory}
+                  chapter={activeChapter}
+                  theme={theme}
+                  language={language}
+                  aiModel={aiModel}
+                  onChapterUpdated={handleChapterUpdated}
+                  onOpenSvgModal={() => setShowSvgModal(true)}
+                  insertSvgRequest={insertSvgRequest}
+                  onSvgInserted={() => setInsertSvgRequest(null)}
+                   onRequestSplit={(startLineNumber, selectedText, content) => {
+                     if (activeChapter) {
+                       setSplitRequest({ chapter: activeChapter, startLineNumber, selectedText, content });
+                     }
+                   }}
+                  helpOpen={editorHelpOpen}
+                  onHelpOpenChange={setEditorHelpOpen}
+                />
+              ) : (
+                <ReaderView
+                  chapter={activeChapter}
+                  accessTier={activeStory.accessTier}
+                  freeChapterCount={
+                    activeStory.freeChapterCount ??
+                    getFreeChapterCount(activeStory.accessTier, activeStory.chapters.length)
+                  }
+                  prevChapter={prevChapter}
+                  nextChapter={nextChapter}
+                  onSelectChapter={handleReaderSelectChapter}
+                  prefs={readerPrefs}
+                  onScrollProgressChange={handleReaderScrollProgress}
+                  restoreRequest={restoreRequest}
+                  onRestoreApplied={handleRestoreApplied}
+                  onRequestSignIn={(reason) => setAuthModal({ tab: 'reader', reason })}
+                  onReactToChapter={(r) => void handleReactToChapter(activeChapter.id, r)}
+                  reactingChapter={reactingChapter}
+                />
+              )}
+            </div>
+          </main>
+        )}
+      </div>
+
+      {/* Print-only Book Edition for Save as PDF */}
+      {activeStory && (
+        <div className="print-book">
+          <div className="print-cover">
+            <p style={{ fontSize: '10pt', letterSpacing: '0.12em', color: '#475569', marginBottom: '12pt' }}>
+              KathaaKaar Edition
+            </p>
+            <h1 style={{ fontFamily: 'var(--font-display)', fontSize: '36pt', lineHeight: 1.15, marginBottom: '16pt' }}>
+              {activeStory.title}
+            </h1>
+            {activeStory.synopsis && (
+              <p style={{ maxWidth: '48ch', fontStyle: 'italic', color: '#334155', marginBottom: '18pt' }}>
+                {activeStory.synopsis}
+              </p>
+            )}
+            <p style={{ fontSize: '10pt', color: '#64748b' }}>
+              {activeStory.targetAudience} · {activeStory.writingStyle} · {activeStory.language} ·{' '}
+              {activeStory.totalWords.toLocaleString()} words
+            </p>
+          </div>
+          {activeStory.chapters
+            .filter((ch) => !ch.isLocked)
+            .map((ch) => (
+              <section key={ch.id} className="print-chapter">
+                <p style={{ fontSize: '9.5pt', color: '#64748b', marginBottom: '4pt' }}>
+                  Chapter {ch.chapterOrder}
+                </p>
+                <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '22pt', marginBottom: '18pt' }}>
+                  {ch.title}
+                </h2>
+                <RichTextView content={ch.content} />
+              </section>
+            ))}
+        </div>
+      )}
+
+      {/* Subtle Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          className="no-print fixed right-5 bottom-5 z-50 rounded-md border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg dark:border-slate-600 dark:bg-slate-800"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Modals */}
+      {authModal && (
+        <AuthModal
+          initialTab={authModal.tab}
+          reasonMessage={authModal.reason}
+          onAuthenticated={(nextUser) => void handleAuthenticated(nextUser)}
+          onClose={() => setAuthModal(null)}
+        />
+      )}
+
+      {user && accountModalTab && (
+        <AccountProfileModal
+          initialTab={accountModalTab}
+          user={user}
+          onUserUpdated={(updatedUser) => setUser(updatedUser)}
+          onOpenStory={(id) => void handleOpenStory(id)}
+          onClose={() => setAccountModalTab(null)}
+        />
+      )}
+
+      {storyModal && (storyModal === 'create' ? isStaff : canEditActiveStory) && (
+        <StorySettingsModal
+          mode={storyModal}
+          initialStory={storyModal === 'edit' ? activeStory : null}
+          saving={savingStory}
+          isAdmin={isAdmin}
+          defaultAuthorName={user?.role === 'writer' ? user.displayName || user.username || '' : ''}
+          openRouterModels={openRouterCatalog.length > 0 ? openRouterCatalog : openRouterConfig.selectedModels}
+          onSave={handleSaveStoryModal}
+          onClose={() => setStoryModal(null)}
+        />
+      )}
+
+      {isAdmin && showOpenRouterModal && (
+        <OpenRouterModal
+          config={openRouterConfig}
+          onConfigUpdated={handleOpenRouterConfigUpdated}
+          onClose={() => setShowOpenRouterModal(false)}
+        />
+      )}
+
+      {canEditActiveStory && mergeSourceChapter && activeStory && (
+        <MergeChapterModal
+          sourceChapter={mergeSourceChapter}
+          chapters={activeStory.chapters}
+          merging={merging}
+          onConfirmMerge={(targetId, deleteSource) =>
+            handleConfirmMerge(mergeSourceChapter.id, targetId, deleteSource)
+          }
+          onClose={() => setMergeSourceChapter(null)}
+        />
+      )}
+
+      {canEditActiveStory && splitRequest && (
+        <SplitChapterModal
+          chapterTitle={splitRequest.chapter.title}
+          startLineNumber={splitRequest.startLineNumber}
+          selectedText={splitRequest.selectedText}
+          splitting={splitting}
+          onConfirmSplit={handleConfirmSplit}
+          onClose={() => setSplitRequest(null)}
+        />
+      )}
+
+      {canEditActiveStory && showOutline && activeStory && (
+        <OutlineDrawer
+          story={activeStory}
+          language={language}
+          aiModel={aiModel}
+          promptText={promptText}
+          onDraftCreated={handleOutlineDraftCreated}
+          onJumpToChapter={(chapterId) => {
+            setActiveChapterId(chapterId);
+            setView('reader');
+          }}
+          onClose={() => setShowOutline(false)}
+        />
+      )}
+
+      {canEditActiveStory &&
+        showExport &&
+        activeStory &&
+        (activeStory.chapters.length > 0 &&
+          activeStory.chapters.some((chapter) => chapter.content.trim().length > 0)) && (
+        <ExportModal story={activeStory} onClose={() => setShowExport(false)} />
+      )}
+
+      {canEditActiveStory && showSvgModal && activeStory && activeChapter && (
+        <SvgIllustrationModal
+          story={activeStory}
+          aiModel={aiModel}
+          onInsertSvg={(svg) => void handleInsertSvgFromModal(svg)}
+          onClose={() => setShowSvgModal(false)}
+        />
+      )}
+
+      {pendingPathChoice && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-[#12171E]">
+            <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">Use suggested path</h2>
+            <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
+              Append to the active chapter or create a new chapter for “{pendingPathChoice.title}”?
+            </p>
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button type="button" onClick={() => setPendingPathChoice(null)} className="rounded-md border px-3 py-2 text-xs">Cancel</button>
+              <button
+                type="button"
+                onClick={() => {
+                  const path = pendingPathChoice;
+                  setPendingPathChoice(null);
+                  void handleContinueStory(path.prompt, 'append');
+                }}
+                className="rounded-md border border-teal-700 px-3 py-2 text-xs font-medium text-teal-800 dark:text-teal-300"
+              >
+                Append to chapter
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const path = pendingPathChoice;
+                  setPendingPathChoice(null);
+                  void handleContinueStory(path.prompt, 'new_chapter');
+                }}
+                className="rounded-md bg-teal-800 px-3 py-2 text-xs font-medium text-white"
+              >
+                Add new chapter
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {reorderConfirm && (
+        <ConfirmDialog
+          title="Rearrange chapters?"
+          message="This changes chapter order and synchronizes the outline chapter order. Continue?"
+          confirmLabel="Rearrange"
+          cancelLabel="Cancel"
+          destructive={false}
+          onConfirm={() => void confirmMoveChapter()}
+          onCancel={() => setReorderConfirm(null)}
+        />
+      )}
+
+      {confirmState &&
+        (confirmState.kind === 'story'
+          ? stories.some((s) => s.id === confirmState.id && canManageStory(s))
+          : canEditActiveStory) && (
+        <ConfirmDialog
+          title="Hey, are you sure?"
+          message={
+            confirmState.kind === 'story'
+              ? `This will permanently delete the story "${confirmState.title}" along with all of its chapters, revisions, and outline from SQLite.`
+              : `This will permanently delete the chapter "${confirmState.title}" and its saved revisions from SQLite.`
+          }
+          confirmLabel={confirmState.kind === 'story' ? 'Delete Story' : 'Delete Chapter'}
+          busy={deleting}
+          onConfirm={() => void executeConfirmedDelete()}
+          onCancel={() => {
+            if (!deleting) setConfirmState(null);
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,557 @@
+import type {
+  AccessTier,
+  AccountSummary,
+  AuthUser,
+  BrainstormPath,
+  Chapter,
+  ChapterKind,
+  ChapterRevision,
+  ContinueDestination,
+  CoverCrop,
+  CoverOption,
+  EngagementStats,
+  ExpansionDepth,
+  GenerationAction,
+  OpenRouterConfigState,
+  OpenRouterModelOption,
+  OutlineItem,
+  ParagraphToolMode,
+  ReactionType,
+  ReadingProgress,
+  SavedPrompt,
+  Story,
+  StoryDetail,
+  StoryLength,
+  TargetAudience,
+  WritingStyle,
+} from './types';
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly retryable: boolean;
+
+  constructor(message: string, status: number, code: string, retryable = false) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+async function request<T>(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 25_000
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      credentials: 'same-origin',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options.headers ?? {}),
+      },
+    });
+
+    const contentType = response.headers.get('content-type') ?? '';
+    const isJson = contentType.includes('application/json');
+    const payload = isJson ? await response.json() : null;
+
+    if (!response.ok) {
+      throw new ApiError(
+        payload?.error || `Request failed with status ${response.status}.`,
+        response.status,
+        payload?.code || 'HTTP_ERROR',
+        Boolean(payload?.retryable ?? response.status >= 500)
+      );
+    }
+
+    if (!isJson || payload === null) {
+      throw new ApiError(
+        'Received an invalid response from the server. Please retry.',
+        502,
+        'INVALID_RESPONSE',
+        true
+      );
+    }
+
+    return payload as T;
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if ((err as { name?: string })?.name === 'AbortError') {
+      throw new ApiError(
+        'The request timed out before finishing. Try a shorter length or retry.',
+        504,
+        'TIMEOUT',
+        true
+      );
+    }
+    throw new ApiError(
+      'Unable to reach the KathaaKaar server. Check your connection and try again.',
+      0,
+      'NETWORK_ERROR',
+      true
+    );
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export interface StoryPayload {
+  title: string;
+  synopsis?: string;
+  coverImage?: string;
+  coverCrop?: CoverCrop;
+  genre?: string;
+  authorName?: string;
+  authorBio?: string;
+  characterDetails: string;
+  settingAtmosphere?: string;
+  targetAudience: TargetAudience;
+  writingStyle: WritingStyle;
+  storyLength: StoryLength;
+  language: string;
+  aiModel: string;
+  accessTier?: AccessTier;
+  isPublished?: boolean;
+}
+
+export const api = {
+  listBuiltInCovers: () =>
+    request<{ covers: CoverOption[] }>('/api/covers'),
+
+  updateBuiltInCovers: (covers: CoverOption[]) =>
+    request<{ covers: CoverOption[] }>('/api/covers', {
+      method: 'PUT',
+      body: JSON.stringify({ covers }),
+    }),
+
+  listStories: () => request<{ stories: Story[] }>('/api/stories'),
+
+  getStory: (id: string) => request<{ story: StoryDetail }>(`/api/stories/${encodeURIComponent(id)}`),
+
+  createStory: (payload: StoryPayload) =>
+    request<{ story: StoryDetail }>('/api/stories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateStory: (id: string, payload: Partial<StoryPayload>) =>
+    request<{ story: StoryDetail }>(`/api/stories/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteStory: (id: string) =>
+    request<{ deleted: boolean }>(`/api/stories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  createChapter: (storyId: string, payload: { title: string; content: string; kind?: ChapterKind }) =>
+    request<{ chapter: Chapter }>(`/api/stories/${encodeURIComponent(storyId)}/chapters`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateChapter: (
+    chapterId: string,
+    payload: { title?: string; content?: string; kind?: ChapterKind; saveRevisionNote?: string }
+  ) =>
+    request<{ chapter: Chapter }>(`/api/chapters/${encodeURIComponent(chapterId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteChapter: (chapterId: string) =>
+    request<{ deleted: boolean }>(`/api/chapters/${encodeURIComponent(chapterId)}`, {
+      method: 'DELETE',
+    }),
+
+  mergeChapter: (sourceChapterId: string, targetChapterId: string, deleteSource = true) =>
+    request<{ targetChapter: Chapter; removedSourceId: string | null }>(
+      `/api/chapters/${encodeURIComponent(sourceChapterId)}/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetChapterId, deleteSource }),
+      }
+    ),
+
+  splitChapter: (sourceChapterId: string, payload: { title: string; startLineNumber: number; content: string }) =>
+    request<{ sourceChapter: Chapter; newChapter: Chapter }>(
+      `/api/chapters/${encodeURIComponent(sourceChapterId)}/split`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  reorderChapters: (storyId: string, orderedIds: string[]) =>
+    request<{ chapters: Chapter[] }>(`/api/stories/${encodeURIComponent(storyId)}/reorder-chapters`, {
+      method: 'POST',
+      body: JSON.stringify({ orderedIds }),
+    }),
+
+  listRevisions: (chapterId: string) =>
+    request<{ revisions: ChapterRevision[] }>(`/api/chapters/${encodeURIComponent(chapterId)}/revisions`),
+
+  restoreRevision: (chapterId: string, revisionId: string) =>
+    request<{ chapter: Chapter }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/restore/${encodeURIComponent(revisionId)}`,
+      { method: 'POST' }
+    ),
+
+  listPrompts: () => request<{ prompts: SavedPrompt[] }>('/api/prompts'),
+
+  savePrompt: (payload: { promptText: string; mode: GenerationAction; label?: string }) =>
+    request<{ prompt: SavedPrompt }>('/api/prompts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  touchPrompt: (id: string) =>
+    request<{ prompt: SavedPrompt }>(`/api/prompts/${encodeURIComponent(id)}/touch`, {
+      method: 'PATCH',
+    }),
+
+  deletePrompt: (id: string) =>
+    request<{ deleted: boolean }>(`/api/prompts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  generateStory: (payload: {
+    storyId: string;
+    prompt: string;
+    action: GenerationAction;
+    language: string;
+    model: string;
+    savePromptToLibrary?: boolean;
+  }) =>
+    request<{
+      chapter: Chapter;
+      suggestedTitle: string;
+      story: StoryDetail;
+      savedPrompt: SavedPrompt | null;
+    }>(
+      '/api/ai/generate-story',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      75_000
+    ),
+
+  runParagraphTool: (payload: {
+    storyId: string;
+    mode: ParagraphToolMode;
+    selectedText: string;
+    surroundingContext: string;
+    instruction: string;
+    expansionDepth: ExpansionDepth;
+    language: string;
+    model: string;
+  }) =>
+    request<{
+      originalText: string;
+      generatedText: string;
+      mode: ParagraphToolMode;
+      model: string;
+    }>(
+      '/api/ai/paragraph-tool',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      45_000
+    ),
+
+  generateSvgPlate: (payload: { storyId: string; scenePrompt: string; model: string }) =>
+    request<{ svg: string }>(
+      '/api/ai/svg-plate',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      45_000
+    ),
+
+  continueStory: (payload: {
+    storyId: string;
+    chapterId?: string;
+    destination: ContinueDestination;
+    direction?: string;
+    language: string;
+    model: string;
+    savePromptToLibrary?: boolean;
+  }) =>
+    request<{
+      mode: ContinueDestination;
+      chapter: Chapter;
+      suggestedTitle: string;
+      previousRevisionId?: string | null;
+      appendedText?: string;
+      story: StoryDetail;
+      savedPrompt: SavedPrompt | null;
+    }>(
+      '/api/ai/continue-story',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      75_000
+    ),
+
+  brainstormPaths: (payload: {
+    storyId: string;
+    chapterId?: string;
+    language: string;
+    model: string;
+  }) =>
+    request<{ paths: BrainstormPath[]; anchorChapterTitle: string | null }>(
+      '/api/ai/brainstorm-paths',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      55_000
+    ),
+
+  listOutline: (storyId: string) =>
+    request<{ outline: OutlineItem[] }>(`/api/stories/${encodeURIComponent(storyId)}/outline`),
+
+  addOutlineItem: (
+    storyId: string,
+    payload: { title: string; arcStage?: string; summary?: string }
+  ) =>
+    request<{ item: OutlineItem }>(`/api/stories/${encodeURIComponent(storyId)}/outline`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateOutlineItem: (
+    itemId: string,
+    payload: { title?: string; arcStage?: string; summary?: string }
+  ) =>
+    request<{ item: OutlineItem }>(`/api/outline/${encodeURIComponent(itemId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteOutlineItem: (itemId: string) =>
+    request<{ deleted: boolean }>(`/api/outline/${encodeURIComponent(itemId)}`, {
+      method: 'DELETE',
+    }),
+
+  generateOutline: (payload: {
+    storyId: string;
+    chapterCount: number;
+    language: string;
+    model: string;
+    prompt?: string;
+  }) =>
+    request<{ outline: OutlineItem[] }>(
+      '/api/ai/generate-outline',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      60_000
+    ),
+
+  populateOutlinePlaceholders: (storyId: string, chapterCount: number) =>
+    request<{ outline: OutlineItem[] }>(
+      `/api/stories/${encodeURIComponent(storyId)}/outline/placeholders`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ chapterCount }),
+      }
+    ),
+
+  reorderOutline: (storyId: string, orderedIds: string[]) =>
+    request<{ outline: OutlineItem[] }>(
+      `/api/stories/${encodeURIComponent(storyId)}/outline/reorder`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ orderedIds }),
+      }
+    ),
+
+  draftOutlineChapter: (
+    itemId: string,
+    payload: { language: string; model: string }
+  ) =>
+    request<{ chapter: Chapter; story: StoryDetail; outline: OutlineItem[] }>(
+      `/api/ai/outline/${encodeURIComponent(itemId)}/draft`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      75_000
+    ),
+
+  getOpenRouterConfig: () =>
+    request<{ config: OpenRouterConfigState }>('/api/providers/openrouter'),
+
+  connectOpenRouter: (apiKey: string) =>
+    request<{ config: OpenRouterConfigState; availableModels: OpenRouterModelOption[] }>(
+      '/api/providers/openrouter/connect',
+      {
+        method: 'POST',
+        body: JSON.stringify({ apiKey }),
+      },
+      30_000
+    ),
+
+  listOpenRouterModels: () =>
+    request<{ availableModels: OpenRouterModelOption[]; config: OpenRouterConfigState }>(
+      '/api/providers/openrouter/models',
+      { method: 'GET' },
+      30_000
+    ),
+
+  listOpenRouterCatalog: () =>
+    request<{ availableModels: OpenRouterModelOption[]; config: OpenRouterConfigState }>(
+      '/api/providers/openrouter/catalog',
+      { method: 'GET' },
+      30_000
+    ),
+
+  saveOpenRouterModels: (selectedModels: OpenRouterModelOption[]) =>
+    request<{ config: OpenRouterConfigState }>('/api/providers/openrouter/models', {
+      method: 'PATCH',
+      body: JSON.stringify({ selectedModels }),
+    }),
+
+  disconnectOpenRouter: () =>
+    request<{ config: OpenRouterConfigState }>('/api/providers/openrouter', {
+      method: 'DELETE',
+    }),
+
+  getGeminiConfig: () =>
+    request<{ config: import('./types').GeminiConfigState }>('/api/providers/gemini'),
+
+  saveGeminiApiKey: (apiKey: string) =>
+    request<{ config: import('./types').GeminiConfigState }>('/api/providers/gemini', {
+      method: 'PUT',
+      body: JSON.stringify({ apiKey }),
+    }),
+
+  disconnectGemini: () =>
+    request<{ config: import('./types').GeminiConfigState }>('/api/providers/gemini', {
+      method: 'DELETE',
+    }),
+
+  rateGeneration: (payload: { chapterId: string; model: string; rating: 'good' | 'bad' }) =>
+    request<{ ok: boolean }>('/api/ai/rating', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  uploadCoverImage: (dataUrl: string) =>
+    request<{ url: string; filename: string; sizeBytes: number; storage: string }>(
+      '/api/uploads/cover',
+      {
+        method: 'POST',
+        body: JSON.stringify({ dataUrl }),
+      },
+      30_000
+    ),
+
+  deleteBuiltInCoverFile: (url: string) =>
+    request<{ deleted: boolean }>('/api/uploads/cover', {
+      method: 'DELETE',
+      body: JSON.stringify({ url }),
+    }),
+
+  getMe: () => request<{ user: AuthUser | null }>('/api/auth/me'),
+
+  adminLogin: (username: string, password: string) =>
+    request<{ user: AuthUser }>('/api/auth/admin-login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  writerLogin: (username: string, password: string) =>
+    request<{ user: AuthUser }>('/api/auth/writer-login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+
+  requestEmailCode: (email: string) =>
+    request<{ sent: boolean; email: string; expiresAt: string; mvpBypassHint: boolean }>(
+      '/api/auth/request-code',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }
+    ),
+
+  verifyEmailCode: (email: string, code: string) =>
+    request<{ user: AuthUser }>('/api/auth/verify-code', {
+      method: 'POST',
+      body: JSON.stringify({ email, code }),
+    }),
+
+  logout: () =>
+    request<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
+  getReadingProgress: (storyId: string) =>
+    request<{ progress: ReadingProgress | null }>(
+      `/api/reading-progress/${encodeURIComponent(storyId)}`
+    ),
+
+  saveReadingProgress: (storyId: string, chapterId: string | null, scrollPct: number) =>
+    request<{ progress: ReadingProgress }>(
+      `/api/reading-progress/${encodeURIComponent(storyId)}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ chapterId, scrollPct }),
+      }
+    ),
+
+  getAccountSummary: () =>
+    request<AccountSummary>('/api/account/summary'),
+
+  updateAccountProfile: (payload: { displayName?: string; bio?: string }) =>
+    request<{ user: AuthUser }>('/api/account/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  recordStoryView: (storyId: string) =>
+    request<{ stats: EngagementStats; recorded: boolean }>(
+      `/api/stories/${encodeURIComponent(storyId)}/view`,
+      { method: 'POST' }
+    ),
+
+  reactToStory: (storyId: string, reaction: ReactionType) =>
+    request<{ stats: EngagementStats }>(
+      `/api/stories/${encodeURIComponent(storyId)}/reaction`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reaction }),
+      }
+    ),
+
+  recordChapterView: (chapterId: string) =>
+    request<{ stats: EngagementStats; recorded: boolean }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/view`,
+      { method: 'POST' }
+    ),
+
+  reactToChapter: (chapterId: string, reaction: ReactionType) =>
+    request<{ stats: EngagementStats }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/reaction`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ reaction }),
+      }
+    ),
+};

@@ -1,0 +1,2026 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { countWords, DEFAULT_COVER_CROP, getFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
+import type {
+  AccessTier,
+  AccountSummary,
+  AuthUser,
+  Chapter,
+  ChapterKind,
+  ChapterRevision,
+  CoverCrop,
+  EngagementStats,
+  GenerationAction,
+  OpenRouterModelOption,
+  OutlineItem,
+  ReactionType,
+  ReadingProgress,
+  SavedPrompt,
+  Story,
+  StoryDetail,
+  StoryLength,
+  TargetAudience,
+  UserRole,
+  WritingStyle,
+} from '../src/types.ts';
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+if (!fs.existsSync(DATA_DIR)) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+const DB_PATH = path.resolve(DATA_DIR, 'kathaakaar.sqlite');
+const db = new DatabaseSync(DB_PATH);
+
+db.exec('PRAGMA journal_mode = WAL;');
+db.exec('PRAGMA foreign_keys = ON;');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS stories (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    synopsis TEXT NOT NULL DEFAULT '',
+    cover_image TEXT NOT NULL DEFAULT '',
+    character_details TEXT NOT NULL DEFAULT '',
+    setting_atmosphere TEXT NOT NULL DEFAULT '',
+    target_audience TEXT NOT NULL DEFAULT 'General',
+    writing_style TEXT NOT NULL DEFAULT 'Descriptive',
+    story_length TEXT NOT NULL DEFAULT 'Too Long (1200 - 1500 words)',
+    language TEXT NOT NULL DEFAULT 'English',
+    ai_model TEXT NOT NULL DEFAULT 'gemini-helium',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS chapters (
+    id TEXT PRIMARY KEY,
+    story_id TEXT NOT NULL,
+    chapter_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'chapter',
+    word_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chapters_story_order
+    ON chapters (story_id, chapter_order);
+
+  CREATE TABLE IF NOT EXISTS chapter_revisions (
+    id TEXT PRIMARY KEY,
+    chapter_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_revisions_chapter_created
+    ON chapter_revisions (chapter_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS prompts (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    prompt_text TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'chapter',
+    last_used_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS story_outlines (
+    id TEXT PRIMARY KEY,
+    story_id TEXT NOT NULL,
+    chapter_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    arc_stage TEXT NOT NULL DEFAULT 'Developing',
+    summary TEXT NOT NULL DEFAULT '',
+    drafted_chapter_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (drafted_chapter_id) REFERENCES chapters(id) ON DELETE SET NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_outlines_story_order
+    ON story_outlines (story_id, chapter_order);
+
+  CREATE TABLE IF NOT EXISTS provider_settings (
+    provider TEXT PRIMARY KEY,
+    api_key TEXT NOT NULL DEFAULT '',
+    selected_models_json TEXT NOT NULL DEFAULT '[]',
+    last_synced_at TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    email TEXT UNIQUE,
+    username TEXT UNIQUE,
+    password_hash TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_sessions_expires
+    ON sessions (expires_at);
+
+  CREATE TABLE IF NOT EXISTS email_login_codes (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    code TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_email_codes_email
+    ON email_login_codes (email, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS reading_progress (
+    session_key TEXT NOT NULL,
+    story_id TEXT NOT NULL,
+    chapter_id TEXT,
+    scroll_pct REAL NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_key, story_id),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS story_views (
+    story_id TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (story_id, actor_key),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS chapter_views (
+    chapter_id TEXT NOT NULL,
+    story_id TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chapter_id, actor_key),
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chapter_views_story
+    ON chapter_views (story_id);
+
+  CREATE TABLE IF NOT EXISTS story_reactions (
+    story_id TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    reaction TEXT NOT NULL CHECK (reaction IN ('like', 'dislike')),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (story_id, actor_key),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS chapter_reactions (
+    chapter_id TEXT NOT NULL,
+    story_id TEXT NOT NULL,
+    actor_key TEXT NOT NULL,
+    reaction TEXT NOT NULL CHECK (reaction IN ('like', 'dislike')),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chapter_id, actor_key),
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chapter_reactions_story
+    ON chapter_reactions (story_id);
+
+  CREATE TABLE IF NOT EXISTS generation_ratings (
+    id TEXT PRIMARY KEY,
+    chapter_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    rating TEXT NOT NULL CHECK (rating IN ('good', 'bad')),
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    UNIQUE(chapter_id, user_id)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_generation_ratings_model
+    ON generation_ratings(model_id, created_at DESC);
+`);
+
+// Safe migrations: add newer story metadata columns if absent
+const storyColumns = db
+  .prepare('PRAGMA table_info(stories)')
+  .all() as unknown as Array<{ name: string }>;
+const ensureStoryColumn = (name: string, ddl: string) => {
+  if (!storyColumns.some((c) => c.name === name)) {
+    db.exec(`ALTER TABLE stories ADD COLUMN ${ddl};`);
+  }
+};
+ensureStoryColumn('access_tier', "access_tier TEXT NOT NULL DEFAULT 'free'");
+ensureStoryColumn('genre', "genre TEXT NOT NULL DEFAULT ''");
+ensureStoryColumn('author_name', "author_name TEXT NOT NULL DEFAULT ''");
+ensureStoryColumn('author_bio', "author_bio TEXT NOT NULL DEFAULT ''");
+ensureStoryColumn('cover_crop', "cover_crop TEXT NOT NULL DEFAULT ''");
+ensureStoryColumn('owner_id', 'owner_id TEXT');
+ensureStoryColumn('is_published', 'is_published INTEGER NOT NULL DEFAULT 1');
+
+// Ensure display_name and bio columns exist on users
+const userColumns = db
+  .prepare('PRAGMA table_info(users)')
+  .all() as unknown as Array<{ name: string }>;
+if (!userColumns.some((c) => c.name === 'display_name')) {
+  db.exec("ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT '';");
+}
+if (!userColumns.some((c) => c.name === 'bio')) {
+  db.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT '';");
+}
+
+// Populate starter stories with genre/author metadata if still blank
+db.prepare(`
+  UPDATE stories
+  SET genre = 'Mystery',
+      author_name = 'Aarav Kulkarni',
+      author_bio = 'Writes quiet coastal mysteries set along monsoon-era rail lines and forgotten civic archives.'
+  WHERE id = 'story_monsoon_viaduct' AND genre = '' AND author_name = ''
+`).run();
+db.prepare(`
+  UPDATE stories
+  SET genre = 'Sci-Fi',
+      author_name = 'Nandini Rao',
+      author_bio = 'Explores archival astronomy, speculative cartography, and the human stories hidden in old star plates.'
+  WHERE id = 'story_glass_observatory' AND genre = '' AND author_name = ''
+`).run();
+
+// Migrate any stories referencing retired Gemini 2.5 IDs to free-tier Gemini Helium
+db.prepare(`
+  UPDATE stories
+  SET ai_model = 'gemini-helium'
+  WHERE ai_model IN ('gemini-2.5-flash', 'gemini-2.5-pro')
+`).run();
+
+interface StoryRow {
+  id: string;
+  owner_id?: string | null;
+  is_published?: number;
+  title: string;
+  synopsis: string;
+  cover_image: string;
+  cover_crop?: string;
+  genre?: string;
+  author_name?: string;
+  author_bio?: string;
+  character_details: string;
+  setting_atmosphere: string;
+  target_audience: string;
+  writing_style: string;
+  story_length: string;
+  language: string;
+  ai_model: string;
+  access_tier?: string;
+  created_at: string;
+  updated_at: string;
+  chapter_count?: number;
+  total_words?: number;
+  view_count?: number;
+  like_count?: number;
+  dislike_count?: number;
+  user_reaction?: string | null;
+}
+
+interface ChapterRow {
+  id: string;
+  story_id: string;
+  chapter_order: number;
+  title: string;
+  content: string;
+  kind: string;
+  word_count: number;
+  view_count?: number;
+  like_count?: number;
+  dislike_count?: number;
+  user_reaction?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RevisionRow {
+  id: string;
+  chapter_id: string;
+  title: string;
+  content: string;
+  note: string;
+  created_at: string;
+}
+
+interface PromptRow {
+  id: string;
+  label: string;
+  prompt_text: string;
+  mode: string;
+  last_used_at: string;
+  created_at: string;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function normalizeAccessTier(raw?: string): AccessTier {
+  if (raw === 'freemium' || raw === 'premium') return raw;
+  return 'free';
+}
+
+function parseCoverCrop(raw?: string): CoverCrop {
+  if (!raw) return DEFAULT_COVER_CROP;
+  try {
+    return normalizeCoverCrop(JSON.parse(raw));
+  } catch {
+    return DEFAULT_COVER_CROP;
+  }
+}
+
+function normalizeReaction(raw?: string | null): ReactionType | null {
+  if (raw === 'like') return 'like';
+  if (raw === 'dislike') return 'dislike';
+  return null;
+}
+
+function mapStory(row: StoryRow): Story {
+  const accessTier = normalizeAccessTier(row.access_tier);
+  const chapterCount = Number(row.chapter_count ?? 0);
+  return {
+    id: row.id,
+    ownerId: row.owner_id ?? null,
+    isPublished: row.is_published === undefined ? true : Number(row.is_published) !== 0,
+    title: row.title,
+    synopsis: row.synopsis,
+    coverImage: row.cover_image,
+    coverCrop: parseCoverCrop(row.cover_crop),
+    genre: row.genre ?? '',
+    authorName: row.author_name ?? '',
+    authorBio: row.author_bio ?? '',
+    characterDetails: row.character_details,
+    settingAtmosphere: row.setting_atmosphere,
+    targetAudience: row.target_audience as TargetAudience,
+    writingStyle: row.writing_style as WritingStyle,
+    storyLength: row.story_length as StoryLength,
+    language: row.language,
+    aiModel: row.ai_model,
+    accessTier,
+    freeChapterCount: getFreeChapterCount(accessTier, chapterCount),
+    chapterCount,
+    totalWords: Number(row.total_words ?? 0),
+    viewCount: Number(row.view_count ?? 0),
+    likeCount: Number(row.like_count ?? 0),
+    dislikeCount: Number(row.dislike_count ?? 0),
+    userReaction: normalizeReaction(row.user_reaction),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapChapter(row: ChapterRow): Chapter {
+  return {
+    id: row.id,
+    storyId: row.story_id,
+    chapterOrder: row.chapter_order,
+    title: row.title,
+    content: row.content,
+    kind: row.kind as ChapterKind,
+    wordCount: row.word_count,
+    viewCount: Number(row.view_count ?? 0),
+    likeCount: Number(row.like_count ?? 0),
+    dislikeCount: Number(row.dislike_count ?? 0),
+    userReaction: normalizeReaction(row.user_reaction),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function mapRevision(row: RevisionRow): ChapterRevision {
+  return {
+    id: row.id,
+    chapterId: row.chapter_id,
+    title: row.title,
+    content: row.content,
+    note: row.note,
+    createdAt: row.created_at,
+  };
+}
+
+function mapPrompt(row: PromptRow): SavedPrompt {
+  return {
+    id: row.id,
+    label: row.label,
+    promptText: row.prompt_text,
+    mode: row.mode as GenerationAction,
+    lastUsedAt: row.last_used_at,
+    createdAt: row.created_at,
+  };
+}
+
+function seedStarterDataIfEmpty(): void {
+  const existing = db.prepare('SELECT COUNT(*) AS count FROM stories').get() as { count: number };
+  if (existing.count > 0) return;
+
+  const ts = nowIso();
+  const s1Id = 'story_monsoon_viaduct';
+  const s2Id = 'story_glass_observatory';
+
+  db.prepare(`
+    INSERT INTO stories (
+      id, title, synopsis, cover_image, character_details, setting_atmosphere,
+      target_audience, writing_style, story_length, language, ai_model, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    s1Id,
+    'The Last Signal at Bhimbetka Halt',
+    'During the heaviest monsoon in forty years, a retired telegraph clerk discovers an unscheduled brass lantern burning on a forgotten stone viaduct.',
+    '/src/assets/images/cover_clockwork_monsoon_1797835569623.jpg',
+    'Raghav Deshmukh (64): patient, observant retired stationmaster who keeps every timetable since 1978 in cloth-bound ledgers. Meera Nair (29): hydrologist measuring flood erosion along the Konkan viaduct, skeptical yet deeply curious about forgotten civic records.',
+    'Coastal Western Ghats during late July monsoon. Persistent silver rain, wet basalt arches, kerosene lantern warmth against blue-grey fog, distant rumble of the night freight.',
+    'Adult',
+    'Descriptive',
+    'Medium (600 - 900 words)',
+    'English',
+    'gemini-helium',
+    ts,
+    ts
+  );
+
+  const ch1Content = `The rain arrived in horizontal sheets before the evening bell could finish its third stroke. Along the stone viaduct, water poured from the carved weep-holes in neat, braided columns, disappearing into the mist that had swallowed the valley since dawn.
+
+Raghav Deshmukh adjusted the wick of his storm lantern and stepped beneath the narrow timber awning of the halt platform. Officially, Bhimbetka Halt had not sold a ticket in eleven years. The paint on the station board had softened into pale chips, yet every Tuesday and Friday he swept the moss from the steps and oiled the iron lever of the outer signal—a habit born less from nostalgia than from respect for well-made things.
+
+That evening, **a second light** flickered two arches across the bridge.
+
+He raised his hand to shield his brow, counting the arches beneath the shifting cloud line. *Impossible,* he murmured. The inspection trolley had been canceled at noon because the culvert near Km 42 was running six inches below the sleepers. Whoever stood beneath that umbrella on the far abutment had walked the service parapet in the dark.
+
+> "A bridge remembers weight differently than a road does," his father used to say. "Listen to the stone before you trust the timetable."
+
+By the time Raghav crossed the slippery ballast with his oilskin buttoned to the collar, the stranger had folded a brass surveyor's tripod beside a waterproof satchel. It was a young woman with rain darkening the edges of her braid and a notebook held tightly inside a waxed sleeve.
+
+"You're the gentleman who keeps the 1978 logbook," she said, raising her voice just enough to carry over the river rushing eighty feet below. "I'm Meera Nair. The district office told me the viaduct records were lost in the fire."
+
+Raghav lowered the lantern so it cast a calm ring across the wet planks between them. <u>The fire had taken the parcel office, never the ledger room.</u>
+
+"Some pages don't survive damp air," he replied quietly. "Come inside the shelter before the coastal wind turns. Whatever you came to measure, it will still be waiting when the kettle boils."`;
+
+  const ch2Content = `Inside the tin-roofed clerk's cabin, the smell of damp cedar mingled with roasted chicory. Raghav unlocked a steel trunk resting on two bricks above the damp floor and withdrew three linen-bound ledgers tied with faded cotton tape.
+
+Meera opened the topmost book slowly, careful not to crease the brittle margins. Between the ordinary entries—freight weights, lamp oil rations, monsoon culvert readings—ran neat **pencil annotations** in a smaller, tilted script. Every seven years, on the exact night the tide peaked against the southern estuary, someone had logged a **half-millimeter drift** in the fourth arch.
+
+"Your predecessors tracked this manually," Meera whispered, tracing the column with her thumbnail. "Modern sensors only went on the bridge last spring."
+
+She pulled a folded transparency sheet from her satchel and laid it over the 1991 page. *The curves matched almost line for line.* Where the river had shifted two meters west after the landslide, the old clerk had noted it in four economical words: *Channel hungry. Watch pier four.*`;
+
+  db.prepare(`
+    INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run('ch_monsoon_1', s1Id, 1, 'Lanterns on the Fourth Arch', ch1Content, 'chapter', countWords(ch1Content), ts, ts);
+
+  db.prepare(`
+    INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run('ch_monsoon_2', s1Id, 2, 'The Ledger Beneath the Floor', ch2Content, 'chapter', countWords(ch2Content), ts, ts);
+
+  db.prepare(`
+    INSERT INTO stories (
+      id, title, synopsis, cover_image, character_details, setting_atmosphere,
+      target_audience, writing_style, story_length, language, ai_model, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    s2Id,
+    'Letters from the Glass Observatory',
+    'An apprentice cartographer cataloging forgotten star plates uncovers margin notes predicting a comet nobody remembers naming.',
+    '/src/assets/images/cover_glass_observatory_1797835567501.jpg',
+    'Aanya Sen (23): meticulous astronomy fellow drawn to archival glass plates. Dr. Henrik Lind (58): quiet observatory archivist who refuses to seal the northern dome.',
+    'High-altitude cedar ridge observatory under crisp autumn twilight. Cool glass domes, brass meridian circles, graphite pencils, silence interrupted only by ticking sidereal clocks.',
+    'Young Adult',
+    'Narrative',
+    'Long (900 - 1200 words)',
+    'English',
+    'gemini-helium',
+    ts,
+    ts
+  );
+
+  const s2Ch1 = `Every plate in drawer fourteen smelled faintly of collodion and pine resin. Aanya lifted the glass rectangle toward the green-shaded desk lamp, resting her elbows on the felt blotter so her fingers would never slip.
+
+Most of the 1934 autumn exposures carried neat white ink indices in the lower corner. **Plate 14-C** carried something else entirely: a crescent sketched in wax pencil, with a brief note dated four weeks *before* the moon could have been in that phase.
+
+Across the rotunda, the sidereal clock clicked once—soft, exact, unhurried. Aanya set the loupe beside her notebook and stepped out onto the iron catwalk just as Dr. Lind swung open the curved shutter of the smaller dome.`;
+
+  db.prepare(`
+    INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run('ch_obs_1', s2Id, 1, 'Drawer Fourteen', s2Ch1, 'chapter', countWords(s2Ch1), ts, ts);
+
+  const starterPrompts: Array<{ id: string; label: string; text: string; mode: GenerationAction }> = [
+    {
+      id: 'prompt_next_chapter',
+      label: 'Advance tension with sensory detail',
+      text: 'Continue directly from the last chapter. Introduce a subtle clue that forces the protagonists to leave shelter before midnight, keeping pacing taut and dialogue grounded.',
+      mode: 'chapter',
+    },
+    {
+      id: 'prompt_plot_twist',
+      label: 'Reveal hidden motive behind the records',
+      text: 'Craft an unexpected but earned plot twist revealing that a trusted archival record was deliberately altered decades ago to protect someone still alive.',
+      mode: 'plot_twist',
+    },
+    {
+      id: 'prompt_character_arc',
+      label: 'Quiet turning point between leads',
+      text: 'Write a character arc beat where the cautious mentor confronts their own regret and shares an unspoken truth with the younger protagonist.',
+      mode: 'character_arc',
+    },
+    {
+      id: 'prompt_opening_scene',
+      label: 'Evocative chapter opening in weather',
+      text: 'Open the next chapter with a distinct shift in weather and light, anchoring the reader inside a single concrete object before widening into the scene.',
+      mode: 'chapter',
+    },
+  ];
+
+  const insertPrompt = db.prepare(`
+    INSERT INTO prompts (id, label, prompt_text, mode, last_used_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  for (const p of starterPrompts) {
+    insertPrompt.run(p.id, p.label, p.text, p.mode, ts, ts);
+  }
+}
+
+seedStarterDataIfEmpty();
+
+function touchStory(storyId: string): void {
+  db.prepare('UPDATE stories SET updated_at = ? WHERE id = ?').run(nowIso(), storyId);
+}
+
+export function listStories(actorKey?: string | null): Story[] {
+  const safeActor = actorKey ?? '';
+  const rows = db.prepare(`
+    SELECT
+      s.*,
+      COUNT(DISTINCT c.id) AS chapter_count,
+      COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0) AS total_words,
+      (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) AS view_count,
+      (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'like') AS like_count,
+      (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'dislike') AS dislike_count,
+      (SELECT sr.reaction FROM story_reactions sr WHERE sr.story_id = s.id AND sr.actor_key = ? LIMIT 1) AS user_reaction
+    FROM stories s
+    LEFT JOIN chapters c ON c.story_id = s.id
+    GROUP BY s.id
+    ORDER BY s.updated_at DESC
+  `).all(safeActor) as unknown as StoryRow[];
+
+  return rows.map(mapStory);
+}
+
+export function getStoryDetail(storyId: string, actorKey?: string | null): StoryDetail | null {
+  const safeActor = actorKey ?? '';
+  const storyRow = db.prepare(`
+    SELECT
+      s.*,
+      COUNT(DISTINCT c.id) AS chapter_count,
+      COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0) AS total_words,
+      (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) AS view_count,
+      (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'like') AS like_count,
+      (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'dislike') AS dislike_count,
+      (SELECT sr.reaction FROM story_reactions sr WHERE sr.story_id = s.id AND sr.actor_key = ? LIMIT 1) AS user_reaction
+    FROM stories s
+    LEFT JOIN chapters c ON c.story_id = s.id
+    WHERE s.id = ?
+    GROUP BY s.id
+  `).get(safeActor, storyId) as unknown as StoryRow | undefined;
+
+  if (!storyRow) return null;
+
+  const chapterRows = db.prepare(`
+    SELECT
+      ch.*,
+      (SELECT COUNT(*) FROM chapter_views cv WHERE cv.chapter_id = ch.id) AS view_count,
+      (SELECT COUNT(*) FROM chapter_reactions cr WHERE cr.chapter_id = ch.id AND cr.reaction = 'like') AS like_count,
+      (SELECT COUNT(*) FROM chapter_reactions cr WHERE cr.chapter_id = ch.id AND cr.reaction = 'dislike') AS dislike_count,
+      (SELECT cr.reaction FROM chapter_reactions cr WHERE cr.chapter_id = ch.id AND cr.actor_key = ? LIMIT 1) AS user_reaction
+    FROM chapters ch
+    WHERE ch.story_id = ?
+    ORDER BY ch.chapter_order ASC, ch.created_at ASC
+  `).all(safeActor, storyId) as unknown as ChapterRow[];
+
+  return {
+    ...mapStory(storyRow),
+    chapters: chapterRows.map(mapChapter),
+  };
+}
+
+export interface CreateStoryInput {
+  ownerId?: string | null;
+  isPublished?: boolean;
+  title: string;
+  synopsis?: string;
+  coverImage?: string;
+  coverCrop?: CoverCrop;
+  genre?: string;
+  authorName?: string;
+  authorBio?: string;
+  characterDetails: string;
+  settingAtmosphere?: string;
+  targetAudience: TargetAudience;
+  writingStyle: WritingStyle;
+  storyLength: StoryLength;
+  language: string;
+  aiModel: string;
+  accessTier?: AccessTier;
+}
+
+export function createStory(input: CreateStoryInput): StoryDetail {
+  const id = `story_${crypto.randomUUID().slice(0, 12)}`;
+  const ts = nowIso();
+  const cropJson = JSON.stringify(normalizeCoverCrop(input.coverCrop));
+  const isPublished = input.isPublished === undefined ? 1 : input.isPublished ? 1 : 0;
+  db.prepare(`
+    INSERT INTO stories (
+      id, owner_id, is_published, title, synopsis, cover_image, cover_crop, genre, author_name, author_bio,
+      character_details, setting_atmosphere,
+      target_audience, writing_style, story_length, language, ai_model, access_tier, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    input.ownerId ?? null,
+    isPublished,
+    input.title.trim(),
+    (input.synopsis ?? '').trim(),
+    (input.coverImage ?? '').trim(),
+    cropJson,
+    (input.genre ?? '').trim(),
+    (input.authorName ?? '').trim(),
+    (input.authorBio ?? '').trim(),
+    input.characterDetails.trim(),
+    (input.settingAtmosphere ?? '').trim(),
+    input.targetAudience,
+    input.writingStyle,
+    input.storyLength,
+    input.language,
+    input.aiModel,
+    normalizeAccessTier(input.accessTier),
+    ts,
+    ts
+  );
+  return getStoryDetail(id)!;
+}
+
+export type UpdateStoryInput = Partial<CreateStoryInput>;
+
+export function updateStory(storyId: string, patch: UpdateStoryInput): StoryDetail | null {
+  const current = db.prepare('SELECT * FROM stories WHERE id = ?').get(storyId) as unknown as StoryRow | undefined;
+  if (!current) return null;
+
+  const ts = nowIso();
+  const nextCropJson =
+    patch.coverCrop !== undefined
+      ? JSON.stringify(normalizeCoverCrop(patch.coverCrop))
+      : current.cover_crop ?? '';
+  const nextPublished =
+    patch.isPublished !== undefined
+      ? patch.isPublished ? 1 : 0
+      : current.is_published === undefined ? 1 : Number(current.is_published);
+
+  db.prepare(`
+    UPDATE stories SET
+      is_published = ?,
+      title = ?,
+      synopsis = ?,
+      cover_image = ?,
+      cover_crop = ?,
+      genre = ?,
+      author_name = ?,
+      author_bio = ?,
+      character_details = ?,
+      setting_atmosphere = ?,
+      target_audience = ?,
+      writing_style = ?,
+      story_length = ?,
+      language = ?,
+      ai_model = ?,
+      access_tier = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    nextPublished,
+    (patch.title ?? current.title).trim(),
+    (patch.synopsis ?? current.synopsis).trim(),
+    (patch.coverImage ?? current.cover_image).trim(),
+    nextCropJson,
+    (patch.genre ?? current.genre ?? '').trim(),
+    (patch.authorName ?? current.author_name ?? '').trim(),
+    (patch.authorBio ?? current.author_bio ?? '').trim(),
+    (patch.characterDetails ?? current.character_details).trim(),
+    (patch.settingAtmosphere ?? current.setting_atmosphere).trim(),
+    patch.targetAudience ?? current.target_audience,
+    patch.writingStyle ?? current.writing_style,
+    patch.storyLength ?? current.story_length,
+    patch.language ?? current.language,
+    patch.aiModel ?? current.ai_model,
+    patch.accessTier ? normalizeAccessTier(patch.accessTier) : normalizeAccessTier(current.access_tier),
+    ts,
+    storyId
+  );
+
+  return getStoryDetail(storyId);
+}
+
+export function deleteStory(storyId: string): boolean {
+  const res = db.prepare('DELETE FROM stories WHERE id = ?').run(storyId);
+  return Number(res.changes) > 0;
+}
+
+export function getChapterById(chapterId: string): Chapter | null {
+  const row = db.prepare('SELECT * FROM chapters WHERE id = ?').get(chapterId) as unknown as ChapterRow | undefined;
+  return row ? mapChapter(row) : null;
+}
+
+export function createChapter(
+  storyId: string,
+  title: string,
+  content: string,
+  kind: ChapterKind = 'chapter'
+): Chapter | null {
+  const storyExists = db.prepare('SELECT id FROM stories WHERE id = ?').get(storyId);
+  if (!storyExists) return null;
+
+  const maxOrderRow = db
+    .prepare('SELECT COALESCE(MAX(chapter_order), 0) AS max_order FROM chapters WHERE story_id = ?')
+    .get(storyId) as unknown as { max_order: number };
+  const order = Number(maxOrderRow.max_order) + 1;
+
+  const id = `ch_${crypto.randomUUID().slice(0, 12)}`;
+  const ts = nowIso();
+  const words = countWords(content);
+
+  db.prepare(`
+    INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, storyId, order, title.trim() || `Chapter ${order}`, content, kind, words, ts, ts);
+
+  touchStory(storyId);
+  syncOutlineWithChapters(storyId);
+  return getChapterById(id);
+}
+
+export function recordRevision(chapterId: string, title: string, content: string, note: string): void {
+  db.prepare(`
+    INSERT INTO chapter_revisions (id, chapter_id, title, content, note, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(`rev_${crypto.randomUUID().slice(0, 12)}`, chapterId, title, content, note, nowIso());
+
+  // Keep most recent 25 revisions per chapter
+  db.prepare(`
+    DELETE FROM chapter_revisions
+    WHERE chapter_id = ?
+      AND id NOT IN (
+        SELECT id FROM chapter_revisions
+        WHERE chapter_id = ?
+        ORDER BY created_at DESC
+        LIMIT 25
+      )
+  `).run(chapterId, chapterId);
+}
+
+export function updateChapter(
+  chapterId: string,
+  patch: { title?: string; content?: string; kind?: ChapterKind; saveRevisionNote?: string }
+): Chapter | null {
+  const current = db.prepare('SELECT * FROM chapters WHERE id = ?').get(chapterId) as unknown as ChapterRow | undefined;
+  if (!current) return null;
+
+  if (patch.saveRevisionNote && (patch.content !== undefined && patch.content !== current.content)) {
+    recordRevision(chapterId, current.title, current.content, patch.saveRevisionNote);
+  }
+
+  const nextTitle = (patch.title ?? current.title).trim() || current.title;
+  const nextContent = patch.content ?? current.content;
+  const nextKind = patch.kind ?? (current.kind as ChapterKind);
+  const words = countWords(nextContent);
+  const ts = nowIso();
+
+  db.prepare(`
+    UPDATE chapters SET
+      title = ?,
+      content = ?,
+      kind = ?,
+      word_count = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(nextTitle, nextContent, nextKind, words, ts, chapterId);
+
+  touchStory(current.story_id);
+  return getChapterById(chapterId);
+}
+
+export function deleteChapter(chapterId: string): boolean {
+  const current = db.prepare('SELECT story_id FROM chapters WHERE id = ?').get(chapterId) as unknown as
+    | { story_id: string }
+    | undefined;
+  if (!current) return false;
+
+  const res = db.prepare('DELETE FROM chapters WHERE id = ?').run(chapterId);
+  if (Number(res.changes) === 0) return false;
+
+  resequenceChapters(current.story_id);
+  touchStory(current.story_id);
+  syncOutlineWithChapters(current.story_id);
+  return true;
+}
+
+export function resequenceChapters(storyId: string, orderedIds?: string[]): Chapter[] {
+  const rows = db.prepare(`
+    SELECT id FROM chapters WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC
+  `).all(storyId) as unknown as Array<{ id: string }>;
+
+  const existingIds = rows.map((r) => r.id);
+  const finalOrder =
+    orderedIds && orderedIds.length > 0
+      ? [
+          ...orderedIds.filter((id) => existingIds.includes(id)),
+          ...existingIds.filter((id) => !orderedIds.includes(id)),
+        ]
+      : existingIds;
+
+  const updateOrder = db.prepare('UPDATE chapters SET chapter_order = ? WHERE id = ? AND story_id = ?');
+  finalOrder.forEach((id, index) => {
+    updateOrder.run(index + 1, id, storyId);
+  });
+
+  touchStory(storyId);
+  syncOutlineWithChapters(storyId);
+  const updated = db.prepare(`
+    SELECT * FROM chapters WHERE story_id = ? ORDER BY chapter_order ASC
+  `).all(storyId) as unknown as ChapterRow[];
+  return updated.map(mapChapter);
+}
+
+export function mergeChapterIntoTarget(
+  sourceChapterId: string,
+  targetChapterId: string,
+  deleteSource = true
+): { targetChapter: Chapter; removedSourceId: string | null } | null {
+  if (sourceChapterId === targetChapterId) return null;
+
+  const source = db.prepare('SELECT * FROM chapters WHERE id = ?').get(sourceChapterId) as unknown as
+    | ChapterRow
+    | undefined;
+  const target = db.prepare('SELECT * FROM chapters WHERE id = ?').get(targetChapterId) as unknown as
+    | ChapterRow
+    | undefined;
+  if (!source || !target || source.story_id !== target.story_id) return null;
+
+  // Save a revision snapshot before modifying the target chapter
+  recordRevision(
+    target.id,
+    target.title,
+    target.content,
+    `Before merging "${source.title}"`
+  );
+
+  const sectionDivider =
+    source.kind === 'plot_twist'
+      ? `\n\n---\n\n### Plot Twist — ${source.title}\n\n`
+      : source.kind === 'character_arc'
+      ? `\n\n---\n\n### Character Arc — ${source.title}\n\n`
+      : `\n\n---\n\n### ${source.title}\n\n`;
+
+  const mergedContent = `${target.content.trimEnd()}${sectionDivider}${source.content.trimStart()}`;
+  const updatedTarget = updateChapter(target.id, { content: mergedContent });
+  if (!updatedTarget) return null;
+
+  let removedSourceId: string | null = null;
+  if (deleteSource) {
+    db.prepare('DELETE FROM chapters WHERE id = ?').run(source.id);
+    resequenceChapters(source.story_id);
+    removedSourceId = source.id;
+  }
+
+  touchStory(source.story_id);
+  return { targetChapter: updatedTarget, removedSourceId };
+}
+
+export function splitChapterAtLine(
+  sourceChapterId: string,
+  title: string,
+  startLineNumber: number,
+  currentContent?: string
+): { sourceChapter: Chapter; newChapter: Chapter } | null {
+  const source = db.prepare('SELECT * FROM chapters WHERE id = ?').get(sourceChapterId) as unknown as
+    | ChapterRow
+    | undefined;
+  if (!source) return null;
+
+  const content = currentContent ?? source.content;
+  const lineCount = content.length === 0 ? 0 : content.split(/\r\n|\n|\r/).length;
+  const minimumStartLine = Math.floor(lineCount / 2) + 1;
+  if (startLineNumber < 2 || startLineNumber < minimumStartLine || startLineNumber > lineCount) return null;
+
+  let splitOffset = 0;
+  let line = 1;
+  const newlinePattern = /\r\n|\n|\r/g;
+  let match: RegExpExecArray | null;
+  while ((match = newlinePattern.exec(content)) && line < startLineNumber) {
+    splitOffset = match.index + match[0].length;
+    line++;
+  }
+  if (line !== startLineNumber) return null;
+
+  const sourceContent = content.slice(0, splitOffset).trimEnd();
+  const newContent = content.slice(splitOffset).trimStart();
+  if (!sourceContent.trim() || !newContent.trim()) return null;
+
+  syncOutlineWithChapters(source.story_id);
+  recordRevision(source.id, source.title, source.content, `Before splitting chapter at line ${startLineNumber}`);
+
+  const ts = nowIso();
+  const sourceOrder = Number(source.chapter_order);
+  db.prepare(`
+    UPDATE chapters SET chapter_order = chapter_order + 1
+    WHERE story_id = ? AND chapter_order > ?
+  `).run(source.story_id, sourceOrder);
+
+  const newChapterId = `ch_${crypto.randomUUID().slice(0, 12)}`;
+  const newOrder = sourceOrder + 1;
+  db.prepare(`
+    INSERT INTO chapters (
+      id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    newChapterId,
+    source.story_id,
+    newOrder,
+    title.trim() || `Chapter ${newOrder}`,
+    newContent,
+    source.kind,
+    countWords(newContent),
+    ts,
+    ts
+  );
+
+  db.prepare(`
+    UPDATE chapters SET content = ?, word_count = ?, updated_at = ?
+    WHERE id = ?
+  `).run(sourceContent, countWords(sourceContent), ts, source.id);
+
+  db.prepare(`
+    UPDATE story_outlines SET chapter_order = chapter_order + 1, updated_at = ?
+    WHERE story_id = ? AND chapter_order >= ?
+  `).run(ts, source.story_id, newOrder);
+  db.prepare(`
+    INSERT INTO story_outlines (
+      id, story_id, chapter_order, title, arc_stage, summary, drafted_chapter_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, 'Developing', '', NULL, ?, ?)
+  `).run(`out_${crypto.randomUUID().slice(0, 12)}`, source.story_id, newOrder, title.trim() || `Chapter ${newOrder}`, ts, ts);
+
+  touchStory(source.story_id);
+  const sourceChapter = getChapterById(source.id);
+  const newChapter = getChapterById(newChapterId);
+  if (!sourceChapter || !newChapter) return null;
+  return { sourceChapter, newChapter };
+}
+
+export function listChapterRevisions(chapterId: string): ChapterRevision[] {
+  const rows = db.prepare(`
+    SELECT * FROM chapter_revisions
+    WHERE chapter_id = ?
+    ORDER BY created_at DESC
+    LIMIT 25
+  `).all(chapterId) as unknown as RevisionRow[];
+  return rows.map(mapRevision);
+}
+
+export function restoreChapterRevision(chapterId: string, revisionId: string): Chapter | null {
+  const current = db.prepare('SELECT * FROM chapters WHERE id = ?').get(chapterId) as unknown as
+    | ChapterRow
+    | undefined;
+  const rev = db.prepare('SELECT * FROM chapter_revisions WHERE id = ? AND chapter_id = ?').get(
+    revisionId,
+    chapterId
+  ) as unknown as RevisionRow | undefined;
+
+  if (!current || !rev) return null;
+
+  recordRevision(chapterId, current.title, current.content, 'Before restoring revision');
+  return updateChapter(chapterId, { title: rev.title, content: rev.content });
+}
+
+export function listPrompts(limit = 25): SavedPrompt[] {
+  const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+  const rows = db.prepare(`
+    SELECT * FROM prompts
+    ORDER BY last_used_at DESC
+    LIMIT ?
+  `).all(safeLimit) as unknown as PromptRow[];
+  return rows.map(mapPrompt);
+}
+
+export function savePrompt(promptText: string, mode: GenerationAction = 'chapter', label?: string): SavedPrompt {
+  const trimmed = promptText.trim();
+  const ts = nowIso();
+  const existing = db
+    .prepare('SELECT * FROM prompts WHERE prompt_text = ? AND mode = ? LIMIT 1')
+    .get(trimmed, mode) as unknown as PromptRow | undefined;
+
+  if (existing) {
+    db.prepare('UPDATE prompts SET last_used_at = ?, label = ? WHERE id = ?').run(
+      ts,
+      label?.trim() || existing.label,
+      existing.id
+    );
+    const updated = db.prepare('SELECT * FROM prompts WHERE id = ?').get(existing.id) as unknown as PromptRow;
+    return mapPrompt(updated);
+  }
+
+  const autoLabel =
+    label?.trim() ||
+    (trimmed.length > 52 ? `${trimmed.slice(0, 52).trim()}…` : trimmed);
+  const id = `prompt_${crypto.randomUUID().slice(0, 12)}`;
+  db.prepare(`
+    INSERT INTO prompts (id, label, prompt_text, mode, last_used_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(id, autoLabel, trimmed, mode, ts, ts);
+
+  const created = db.prepare('SELECT * FROM prompts WHERE id = ?').get(id) as unknown as PromptRow;
+  return mapPrompt(created);
+}
+
+export function touchPrompt(promptId: string): SavedPrompt | null {
+  const existing = db.prepare('SELECT * FROM prompts WHERE id = ?').get(promptId) as unknown as PromptRow | undefined;
+  if (!existing) return null;
+  db.prepare('UPDATE prompts SET last_used_at = ? WHERE id = ?').run(nowIso(), promptId);
+  const updated = db.prepare('SELECT * FROM prompts WHERE id = ?').get(promptId) as unknown as PromptRow;
+  return mapPrompt(updated);
+}
+
+export function deletePrompt(promptId: string): boolean {
+  const res = db.prepare('DELETE FROM prompts WHERE id = ?').run(promptId);
+  return Number(res.changes) > 0;
+}
+
+interface OutlineRow {
+  id: string;
+  story_id: string;
+  chapter_order: number;
+  title: string;
+  arc_stage: string;
+  summary: string;
+  drafted_chapter_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapOutline(row: OutlineRow): OutlineItem {
+  return {
+    id: row.id,
+    storyId: row.story_id,
+    chapterOrder: row.chapter_order,
+    title: row.title,
+    arcStage: row.arc_stage,
+    summary: row.summary,
+    draftedChapterId: row.drafted_chapter_id,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listOutline(storyId: string): OutlineItem[] {
+  const rows = db.prepare(`
+    SELECT * FROM story_outlines
+    WHERE story_id = ?
+    ORDER BY chapter_order ASC, created_at ASC
+  `).all(storyId) as unknown as OutlineRow[];
+  return rows.map(mapOutline);
+}
+
+export function syncOutlineWithChapters(storyId: string): void {
+  const chapters = db.prepare(`
+    SELECT id, chapter_order, title FROM chapters
+    WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC
+  `).all(storyId) as unknown as Array<{ id: string; chapter_order: number; title: string }>;
+  const outlines = db.prepare(`
+    SELECT id, chapter_order, drafted_chapter_id FROM story_outlines
+    WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC
+  `).all(storyId) as unknown as Array<{ id: string; chapter_order: number; drafted_chapter_id: string | null }>;
+
+  if (outlines.length < chapters.length) {
+    const ts = nowIso();
+    const insert = db.prepare(`
+      INSERT INTO story_outlines (
+        id, story_id, chapter_order, title, arc_stage, summary, drafted_chapter_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, 'Developing', '', NULL, ?, ?)
+    `);
+    for (let i = outlines.length + 1; i <= chapters.length; i++) {
+      insert.run(`out_${crypto.randomUUID().slice(0, 12)}`, storyId, i, `Chapter ${i}`, ts, ts);
+    }
+  }
+
+  const current = db.prepare(`
+    SELECT id, chapter_order, drafted_chapter_id FROM story_outlines
+    WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC
+  `).all(storyId) as unknown as Array<{ id: string; chapter_order: number; drafted_chapter_id: string | null }>;
+  const chapterRank = new Map(chapters.map((chapter) => [chapter.id, chapter.chapter_order]));
+  const claimed = new Set<number>();
+  const placements = new Map<string, number>();
+
+  current.forEach((item) => {
+    const rank = item.drafted_chapter_id ? chapterRank.get(item.drafted_chapter_id) : undefined;
+    if (rank && !claimed.has(rank)) {
+      placements.set(item.id, rank);
+      claimed.add(rank);
+    }
+  });
+
+  const unlinked = current
+    .filter((item) => !placements.has(item.id))
+    .sort((a, b) => a.chapter_order - b.chapter_order);
+  unlinked.forEach((item) => {
+    let desired =
+      item.chapter_order > 0 && item.chapter_order <= chapters.length && !claimed.has(item.chapter_order)
+        ? item.chapter_order
+        : 1;
+    if (claimed.has(desired)) {
+      desired = 1;
+      while (desired <= chapters.length && claimed.has(desired)) desired++;
+    }
+    placements.set(item.id, desired);
+    claimed.add(desired);
+  });
+
+  const update = db.prepare('UPDATE story_outlines SET chapter_order = ?, updated_at = ? WHERE id = ?');
+  placements.forEach((order, id) => update.run(order, nowIso(), id));
+  touchStory(storyId);
+}
+
+export function getOutlineItem(itemId: string): OutlineItem | null {
+  const row = db.prepare('SELECT * FROM story_outlines WHERE id = ?').get(itemId) as unknown as
+    | OutlineRow
+    | undefined;
+  return row ? mapOutline(row) : null;
+}
+
+export function replaceOutline(
+  storyId: string,
+  items: Array<{ chapterOrder: number; title: string; arcStage: string; summary: string }>
+): OutlineItem[] {
+  const ts = nowIso();
+  db.prepare('DELETE FROM story_outlines WHERE story_id = ?').run(storyId);
+  const insert = db.prepare(`
+    INSERT INTO story_outlines (
+      id, story_id, chapter_order, title, arc_stage, summary, drafted_chapter_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+  `);
+  items.forEach((item, idx) => {
+    insert.run(
+      `out_${crypto.randomUUID().slice(0, 12)}`,
+      storyId,
+      item.chapterOrder > 0 ? item.chapterOrder : idx + 1,
+      item.title.trim() || `Chapter ${idx + 1}`,
+      item.arcStage.trim() || 'Scene',
+      item.summary.trim(),
+      ts,
+      ts
+    );
+  });
+  touchStory(storyId);
+  return listOutline(storyId);
+}
+
+export function reorderOutline(storyId: string, orderedIds: string[]): OutlineItem[] {
+  const rows = db
+    .prepare('SELECT id FROM story_outlines WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC')
+    .all(storyId) as unknown as Array<{ id: string }>;
+  const existingIds = rows.map((row) => row.id);
+  const finalOrder = [
+    ...orderedIds.filter((id) => existingIds.includes(id)),
+    ...existingIds.filter((id) => !orderedIds.includes(id)),
+  ];
+  const update = db.prepare('UPDATE story_outlines SET chapter_order = ?, updated_at = ? WHERE id = ?');
+  finalOrder.forEach((id, index) => update.run(index + 1, nowIso(), id));
+  touchStory(storyId);
+  return listOutline(storyId);
+}
+
+export function addOutlineItem(
+  storyId: string,
+  input: { title: string; arcStage?: string; summary?: string }
+): OutlineItem | null {
+  const exists = db.prepare('SELECT id FROM stories WHERE id = ?').get(storyId);
+  if (!exists) return null;
+  const maxRow = db
+    .prepare('SELECT COALESCE(MAX(chapter_order), 0) AS max_order FROM story_outlines WHERE story_id = ?')
+    .get(storyId) as unknown as { max_order: number };
+  const order = Number(maxRow.max_order) + 1;
+  const id = `out_${crypto.randomUUID().slice(0, 12)}`;
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO story_outlines (
+      id, story_id, chapter_order, title, arc_stage, summary, drafted_chapter_id, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+  `).run(
+    id,
+    storyId,
+    order,
+    input.title.trim() || `Chapter ${order}`,
+    (input.arcStage ?? 'Developing').trim() || 'Developing',
+    (input.summary ?? '').trim(),
+    ts,
+    ts
+  );
+  touchStory(storyId);
+  return getOutlineItem(id);
+}
+
+export function updateOutlineItem(
+  itemId: string,
+  patch: { title?: string; arcStage?: string; summary?: string }
+): OutlineItem | null {
+  const current = db.prepare('SELECT * FROM story_outlines WHERE id = ?').get(itemId) as unknown as
+    | OutlineRow
+    | undefined;
+  if (!current) return null;
+  const ts = nowIso();
+  db.prepare(`
+    UPDATE story_outlines SET
+      title = ?,
+      arc_stage = ?,
+      summary = ?,
+      updated_at = ?
+    WHERE id = ?
+  `).run(
+    (patch.title ?? current.title).trim() || current.title,
+    (patch.arcStage ?? current.arc_stage).trim() || current.arc_stage,
+    (patch.summary ?? current.summary).trim(),
+    ts,
+    itemId
+  );
+  touchStory(current.story_id);
+  return getOutlineItem(itemId);
+}
+
+export function linkOutlineItemToChapter(itemId: string, chapterId: string): OutlineItem | null {
+  const current = db.prepare('SELECT * FROM story_outlines WHERE id = ?').get(itemId) as unknown as
+    | OutlineRow
+    | undefined;
+  if (!current) return null;
+  db.prepare('UPDATE story_outlines SET drafted_chapter_id = ?, updated_at = ? WHERE id = ?').run(
+    chapterId,
+    nowIso(),
+    itemId
+  );
+  return getOutlineItem(itemId);
+}
+
+export function deleteOutlineItem(itemId: string): boolean {
+  const current = db.prepare('SELECT story_id FROM story_outlines WHERE id = ?').get(itemId) as unknown as
+    | { story_id: string }
+    | undefined;
+  if (!current) return false;
+  const res = db.prepare('DELETE FROM story_outlines WHERE id = ?').run(itemId);
+  if (Number(res.changes) === 0) return false;
+
+  const remaining = db
+    .prepare('SELECT id FROM story_outlines WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC')
+    .all(current.story_id) as unknown as Array<{ id: string }>;
+  const reorder = db.prepare('UPDATE story_outlines SET chapter_order = ? WHERE id = ?');
+  remaining.forEach((row, idx) => reorder.run(idx + 1, row.id));
+  touchStory(current.story_id);
+  return true;
+}
+
+export function appendToChapterWithRevision(
+  chapterId: string,
+  addition: string,
+  note = 'Before Continue Story append'
+): { chapter: Chapter; previousRevisionId: string | null } | null {
+  const current = db.prepare('SELECT * FROM chapters WHERE id = ?').get(chapterId) as unknown as
+    | ChapterRow
+    | undefined;
+  if (!current) return null;
+
+  const revId = `rev_${crypto.randomUUID().slice(0, 12)}`;
+  db.prepare(`
+    INSERT INTO chapter_revisions (id, chapter_id, title, content, note, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(revId, chapterId, current.title, current.content, note, nowIso());
+
+  const sep = current.content.trim() ? '\n\n' : '';
+  const merged = `${current.content.trimEnd()}${sep}${addition.trimStart()}`;
+  const updated = updateChapter(chapterId, { content: merged });
+  if (!updated) return null;
+
+  return { chapter: updated, previousRevisionId: revId };
+}
+
+export interface ProviderSettingsRow {
+  provider: string;
+  api_key: string;
+  selected_models_json: string;
+  last_synced_at: string | null;
+  updated_at: string;
+}
+
+export function getOpenRouterSettingsRow(): ProviderSettingsRow | null {
+  const row = db
+    .prepare('SELECT * FROM provider_settings WHERE provider = ?')
+    .get('openrouter') as unknown as ProviderSettingsRow | undefined;
+  return row ?? null;
+}
+
+export function parseSelectedModelsJson(raw: string): OpenRouterModelOption[] {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((m): m is OpenRouterModelOption => {
+        return (
+          Boolean(m) &&
+          typeof m === 'object' &&
+          typeof (m as OpenRouterModelOption).id === 'string' &&
+          typeof (m as OpenRouterModelOption).rawId === 'string' &&
+          typeof (m as OpenRouterModelOption).label === 'string'
+        );
+      });
+  } catch {
+    return [];
+  }
+}
+
+export function saveOpenRouterConnection(
+  apiKey: string,
+  selectedModels: OpenRouterModelOption[]
+): void {
+  const ts = nowIso();
+  const safeModels = JSON.stringify(selectedModels);
+  db.prepare(`
+    INSERT INTO provider_settings (provider, api_key, selected_models_json, last_synced_at, updated_at)
+    VALUES ('openrouter', ?, ?, ?, ?)
+    ON CONFLICT(provider) DO UPDATE SET
+      api_key = excluded.api_key,
+      selected_models_json = excluded.selected_models_json,
+      last_synced_at = excluded.last_synced_at,
+      updated_at = excluded.updated_at
+  `).run(apiKey, safeModels, ts, ts);
+}
+
+export function updateOpenRouterSelectedModels(
+  selectedModels: OpenRouterModelOption[]
+): void {
+  const ts = nowIso();
+  const safeModels = JSON.stringify(selectedModels);
+  const existing = getOpenRouterSettingsRow();
+  if (existing) {
+    db.prepare(`
+      UPDATE provider_settings
+      SET selected_models_json = ?, last_synced_at = ?, updated_at = ?
+      WHERE provider = 'openrouter'
+    `).run(safeModels, ts, ts);
+  } else {
+    db.prepare(`
+      INSERT INTO provider_settings (provider, api_key, selected_models_json, last_synced_at, updated_at)
+      VALUES ('openrouter', '', ?, ?, ?)
+    `).run(safeModels, ts, ts);
+  }
+}
+
+export function disconnectOpenRouter(): void {
+  db.prepare('DELETE FROM provider_settings WHERE provider = ?').run('openrouter');
+  db.prepare(`
+    UPDATE stories
+    SET ai_model = 'gemini-helium'
+    WHERE ai_model LIKE 'openrouter:%'
+  `).run();
+}
+
+export interface GeminiSettingsRow {
+  provider: string;
+  api_key: string;
+  updated_at: string;
+}
+
+export function getGeminiSettingsRow(): GeminiSettingsRow | null {
+  const row = db
+    .prepare('SELECT provider, api_key, updated_at FROM provider_settings WHERE provider = ?')
+    .get('gemini') as unknown as GeminiSettingsRow | undefined;
+  return row ?? null;
+}
+
+export function getEffectiveGeminiApiKey(): string {
+  return getGeminiSettingsRow()?.api_key?.trim() ?? '';
+}
+
+export function saveGeminiApiKey(apiKey: string): void {
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO provider_settings (provider, api_key, selected_models_json, last_synced_at, updated_at)
+    VALUES ('gemini', ?, '[]', NULL, ?)
+    ON CONFLICT(provider) DO UPDATE SET
+      api_key = excluded.api_key,
+      updated_at = excluded.updated_at
+  `).run(apiKey, ts);
+}
+
+export function disconnectGemini(): void {
+  db.prepare('DELETE FROM provider_settings WHERE provider = ?').run('gemini');
+}
+
+export function saveGenerationRating(input: {
+  chapterId: string;
+  userId: string;
+  modelId: string;
+  rating: 'good' | 'bad';
+}): void {
+  db.prepare(`
+    INSERT INTO generation_ratings (id, chapter_id, user_id, model_id, rating, created_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(chapter_id, user_id) DO UPDATE SET
+      model_id = excluded.model_id,
+      rating = excluded.rating,
+      created_at = excluded.created_at
+  `).run(
+    `rating_${crypto.randomUUID().slice(0, 12)}`,
+    input.chapterId,
+    input.userId,
+    input.modelId.slice(0, 120),
+    input.rating,
+    nowIso()
+  );
+}
+
+export function getGenerationRatingScore(modelId: string): number {
+  const row = db.prepare(`
+    SELECT
+      SUM(CASE WHEN rating = 'good' THEN 1 ELSE 0 END) AS good_count,
+      COUNT(*) AS total_count
+    FROM generation_ratings
+    WHERE model_id = ?
+  `).get(modelId) as unknown as { good_count: number | null; total_count: number | null } | undefined;
+  const total = Number(row?.total_count ?? 0);
+  if (total === 0) return 0.5;
+  const good = Number(row?.good_count ?? 0);
+  return (good + 1) / (total + 2);
+}
+
+// ---------- Auth, Sessions (6h TTL), Email OTP & Reading Progress ----------
+
+const SESSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const OTP_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function upsertSeededStaffUser(
+  username: string,
+  password: string,
+  role: 'admin' | 'writer',
+  displayName: string,
+  email: string | null = null,
+  bio = ''
+): string {
+  const normalized = username.trim().toLowerCase();
+  const existing = db
+    .prepare('SELECT id, display_name, bio FROM users WHERE username = ? LIMIT 1')
+    .get(normalized) as unknown as { id: string; display_name?: string; bio?: string } | undefined;
+
+  if (existing) {
+    if (!existing.display_name) {
+      db.prepare('UPDATE users SET display_name = ? WHERE id = ?').run(displayName, existing.id);
+    }
+    if (!existing.bio && bio) {
+      db.prepare('UPDATE users SET bio = ? WHERE id = ?').run(bio, existing.id);
+    }
+    return existing.id;
+  }
+
+  const ts = nowIso();
+  const id = role === 'admin' ? `usr_admin_${crypto.randomUUID().slice(0, 8)}` : `usr_writer_${normalized}`;
+  db.prepare(`
+    INSERT INTO users (id, role, email, username, display_name, bio, password_hash, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, role, email, normalized, displayName, bio, hashPassword(password), ts, ts);
+  return id;
+}
+
+function ensureStaffUsersSeeded(): void {
+  const adminUsername = (process.env.ADMIN_USERNAME?.trim() || 'admin').toLowerCase();
+  const adminPassword = process.env.ADMIN_PASSWORD?.trim() || 'admin';
+  upsertSeededStaffUser(
+    adminUsername,
+    adminPassword,
+    'admin',
+    'Admin',
+    null,
+    'Managing editor overseeing KathaaKaar stories, access tiers, and platform settings.'
+  );
+
+  // Seeded author/writer accounts for multi-author ownership testing
+  const aaravId = upsertSeededStaffUser(
+    'aarav',
+    'aarav',
+    'writer',
+    'Aarav Kulkarni',
+    'aarav@kathaakaar.local',
+    'Writes quiet coastal mysteries set along monsoon-era rail lines and forgotten civic archives.'
+  );
+  const nandiniId = upsertSeededStaffUser(
+    'nandini',
+    'nandini',
+    'writer',
+    'Nandini Rao',
+    'nandini@kathaakaar.local',
+    'Explores archival astronomy, speculative cartography, and the human stories hidden in old star plates.'
+  );
+
+  // Assign starter stories to their respective authors if unowned
+  db.prepare(`
+    UPDATE stories SET owner_id = ?, is_published = 1
+    WHERE id = 'story_monsoon_viaduct' AND (owner_id IS NULL OR owner_id = '')
+  `).run(aaravId);
+  db.prepare(`
+    UPDATE stories SET owner_id = ?, is_published = 1
+    WHERE id = 'story_glass_observatory' AND (owner_id IS NULL OR owner_id = '')
+  `).run(nandiniId);
+}
+
+ensureStaffUsersSeeded();
+
+interface UserRow {
+  id: string;
+  role: string;
+  email: string | null;
+  username: string | null;
+  display_name?: string | null;
+  bio?: string | null;
+  password_hash: string | null;
+}
+
+function normalizeUserRole(raw: string): UserRole {
+  if (raw === 'admin') return 'admin';
+  if (raw === 'writer') return 'writer';
+  return 'reader';
+}
+
+export function authenticateStaff(username: string, password: string): AuthUser | null {
+  const cleaned = username.trim().toLowerCase();
+  const row = db
+    .prepare("SELECT * FROM users WHERE username = ? AND role IN ('admin', 'writer') LIMIT 1")
+    .get(cleaned) as unknown as UserRow | undefined;
+  if (!row || !row.password_hash) return null;
+  if (!verifyPassword(password, row.password_hash)) return null;
+  const role = normalizeUserRole(row.role);
+  return {
+    id: row.id,
+    role,
+    email: row.email,
+    username: row.username,
+    displayName: row.display_name || (role === 'admin' ? 'Admin' : row.username),
+    bio: row.bio ?? '',
+    expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
+  };
+}
+
+export function authenticateAdmin(username: string, password: string): AuthUser | null {
+  const user = authenticateStaff(username, password);
+  if (!user || user.role !== 'admin') return null;
+  return user;
+}
+
+export function createEmailLoginCode(email: string): { code: string; expiresAt: string } {
+  const normalized = email.trim().toLowerCase();
+  const code = String(crypto.randomInt(0, 10000)).padStart(4, '0');
+  const ts = nowIso();
+  const expiresAt = new Date(Date.now() + OTP_TTL_MS).toISOString();
+
+  // Invalidate prior unconsumed codes for this email
+  db.prepare('UPDATE email_login_codes SET consumed = 1 WHERE email = ? AND consumed = 0').run(
+    normalized
+  );
+
+  db.prepare(`
+    INSERT INTO email_login_codes (id, email, code, expires_at, consumed, created_at)
+    VALUES (?, ?, ?, ?, 0, ?)
+  `).run(`otp_${crypto.randomUUID().slice(0, 12)}`, normalized, code, expiresAt, ts);
+
+  return { code, expiresAt };
+}
+
+export function verifyEmailLoginCode(email: string, enteredCode: string): AuthUser | null {
+  const normalized = email.trim().toLowerCase();
+  const code = enteredCode.trim();
+  const now = nowIso();
+
+  // MVP bypass code '1111' explicitly requested by the owner
+  const isMvpBypass = code === '1111';
+
+  const latest = db
+    .prepare(`
+      SELECT * FROM email_login_codes
+      WHERE email = ? AND consumed = 0 AND expires_at > ?
+      ORDER BY created_at DESC
+      LIMIT 1
+    `)
+    .get(normalized, now) as unknown as
+    | { id: string; code: string; expires_at: string }
+    | undefined;
+
+  if (!isMvpBypass) {
+    if (!latest) return null;
+    const a = Buffer.from(latest.code);
+    const b = Buffer.from(code);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  }
+
+  if (latest) {
+    db.prepare('UPDATE email_login_codes SET consumed = 1 WHERE id = ?').run(latest.id);
+  }
+
+  let userRow = db
+    .prepare('SELECT * FROM users WHERE email = ? LIMIT 1')
+    .get(normalized) as unknown as UserRow | undefined;
+
+  if (!userRow) {
+    const id = `usr_${crypto.randomUUID().slice(0, 12)}`;
+    db.prepare(`
+      INSERT INTO users (id, role, email, username, display_name, password_hash, created_at, updated_at)
+      VALUES (?, 'reader', ?, NULL, '', NULL, ?, ?)
+    `).run(id, normalized, now, now);
+    userRow = {
+      id,
+      role: 'reader',
+      email: normalized,
+      username: null,
+      display_name: '',
+      password_hash: null,
+    };
+  }
+
+  const role = normalizeUserRole(userRow.role);
+  return {
+    id: userRow.id,
+    role,
+    email: userRow.email,
+    username: userRow.username,
+    displayName: userRow.display_name || userRow.email?.split('@')[0] || 'Reader',
+    expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
+  };
+}
+
+export function createSession(userId: string): { token: string; expiresAt: string } {
+  const token = crypto.randomBytes(32).toString('hex');
+  const tokenHash = hashToken(token);
+  const ts = nowIso();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+
+  // Opportunistic cleanup of expired sessions
+  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(ts);
+
+  db.prepare(`
+    INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(tokenHash, userId, expiresAt, ts);
+
+  return { token, expiresAt };
+}
+
+export function getSessionUser(rawToken: string | undefined | null): AuthUser | null {
+  if (!rawToken || rawToken.length < 20) return null;
+  const tokenHash = hashToken(rawToken);
+  const now = nowIso();
+
+  const row = db
+    .prepare(`
+      SELECT u.id, u.role, u.email, u.username, u.display_name, u.bio, s.expires_at
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = ? AND s.expires_at > ?
+      LIMIT 1
+    `)
+    .get(tokenHash, now) as unknown as
+    | {
+        id: string;
+        role: string;
+        email: string | null;
+        username: string | null;
+        display_name?: string | null;
+        bio?: string | null;
+        expires_at: string;
+      }
+    | undefined;
+
+  if (!row) return null;
+  const role = normalizeUserRole(row.role);
+  return {
+    id: row.id,
+    role,
+    email: row.email,
+    username: row.username,
+    displayName: row.display_name || (role === 'admin' ? 'Admin' : row.username || row.email?.split('@')[0] || 'Reader'),
+    bio: row.bio ?? '',
+    expiresAt: row.expires_at,
+  };
+}
+
+export function deleteSession(rawToken: string | undefined | null): void {
+  if (!rawToken) return;
+  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(rawToken));
+}
+
+export function getReadingProgress(sessionKey: string, storyId: string): ReadingProgress | null {
+  const row = db
+    .prepare(`
+      SELECT story_id, chapter_id, scroll_pct, updated_at
+      FROM reading_progress
+      WHERE session_key = ? AND story_id = ?
+      LIMIT 1
+    `)
+    .get(sessionKey, storyId) as unknown as
+    | { story_id: string; chapter_id: string | null; scroll_pct: number; updated_at: string }
+    | undefined;
+  if (!row) return null;
+  return {
+    storyId: row.story_id,
+    chapterId: row.chapter_id,
+    scrollPct: Number(row.scroll_pct) || 0,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function upsertReadingProgress(
+  sessionKey: string,
+  storyId: string,
+  chapterId: string | null,
+  scrollPct: number
+): ReadingProgress {
+  const clamped = Math.max(0, Math.min(100, Number(scrollPct) || 0));
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO reading_progress (session_key, story_id, chapter_id, scroll_pct, updated_at)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(session_key, story_id) DO UPDATE SET
+      chapter_id = excluded.chapter_id,
+      scroll_pct = excluded.scroll_pct,
+      updated_at = excluded.updated_at
+  `).run(sessionKey, storyId, chapterId, clamped, ts);
+
+  return {
+    storyId,
+    chapterId,
+    scrollPct: clamped,
+    updatedAt: ts,
+  };
+}
+
+// ---------- Unique Views, Likes/Dislikes & Account Summary ----------
+
+export function getStoryEngagement(storyId: string, actorKey?: string | null): EngagementStats {
+  const safeActor = actorKey ?? '';
+  const row = db
+    .prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM story_views WHERE story_id = ?) AS views,
+        (SELECT COUNT(*) FROM story_reactions WHERE story_id = ? AND reaction = 'like') AS likes,
+        (SELECT COUNT(*) FROM story_reactions WHERE story_id = ? AND reaction = 'dislike') AS dislikes,
+        (SELECT reaction FROM story_reactions WHERE story_id = ? AND actor_key = ? LIMIT 1) AS user_reaction
+    `)
+    .get(storyId, storyId, storyId, storyId, safeActor) as unknown as {
+      views: number;
+      likes: number;
+      dislikes: number;
+      user_reaction: string | null;
+    };
+
+  return {
+    views: Number(row?.views ?? 0),
+    likes: Number(row?.likes ?? 0),
+    dislikes: Number(row?.dislikes ?? 0),
+    userReaction: normalizeReaction(row?.user_reaction),
+  };
+}
+
+export function getChapterEngagement(chapterId: string, actorKey?: string | null): EngagementStats {
+  const safeActor = actorKey ?? '';
+  const row = db
+    .prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM chapter_views WHERE chapter_id = ?) AS views,
+        (SELECT COUNT(*) FROM chapter_reactions WHERE chapter_id = ? AND reaction = 'like') AS likes,
+        (SELECT COUNT(*) FROM chapter_reactions WHERE chapter_id = ? AND reaction = 'dislike') AS dislikes,
+        (SELECT reaction FROM chapter_reactions WHERE chapter_id = ? AND actor_key = ? LIMIT 1) AS user_reaction
+    `)
+    .get(chapterId, chapterId, chapterId, chapterId, safeActor) as unknown as {
+      views: number;
+      likes: number;
+      dislikes: number;
+      user_reaction: string | null;
+    };
+
+  return {
+    views: Number(row?.views ?? 0),
+    likes: Number(row?.likes ?? 0),
+    dislikes: Number(row?.dislikes ?? 0),
+    userReaction: normalizeReaction(row?.user_reaction),
+  };
+}
+
+export function recordStoryView(
+  storyId: string,
+  actorKey: string
+): { stats: EngagementStats; recorded: boolean } {
+  const res = db
+    .prepare('INSERT OR IGNORE INTO story_views (story_id, actor_key, created_at) VALUES (?, ?, ?)')
+    .run(storyId, actorKey, nowIso());
+  return {
+    recorded: Number(res.changes) > 0,
+    stats: getStoryEngagement(storyId, actorKey),
+  };
+}
+
+export function recordChapterView(
+  chapterId: string,
+  storyId: string,
+  actorKey: string
+): { stats: EngagementStats; recorded: boolean } {
+  const res = db
+    .prepare('INSERT OR IGNORE INTO chapter_views (chapter_id, story_id, actor_key, created_at) VALUES (?, ?, ?, ?)')
+    .run(chapterId, storyId, actorKey, nowIso());
+  return {
+    recorded: Number(res.changes) > 0,
+    stats: getChapterEngagement(chapterId, actorKey),
+  };
+}
+
+export function toggleStoryReaction(
+  storyId: string,
+  actorKey: string,
+  reaction: ReactionType
+): EngagementStats {
+  const existing = db
+    .prepare('SELECT reaction FROM story_reactions WHERE story_id = ? AND actor_key = ? LIMIT 1')
+    .get(storyId, actorKey) as unknown as { reaction: string } | undefined;
+
+  if (existing?.reaction === reaction) {
+    db.prepare('DELETE FROM story_reactions WHERE story_id = ? AND actor_key = ?').run(storyId, actorKey);
+  } else {
+    db.prepare(`
+      INSERT INTO story_reactions (story_id, actor_key, reaction, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(story_id, actor_key) DO UPDATE SET
+        reaction = excluded.reaction,
+        updated_at = excluded.updated_at
+    `).run(storyId, actorKey, reaction, nowIso());
+  }
+
+  return getStoryEngagement(storyId, actorKey);
+}
+
+export function toggleChapterReaction(
+  chapterId: string,
+  storyId: string,
+  actorKey: string,
+  reaction: ReactionType
+): EngagementStats {
+  const existing = db
+    .prepare('SELECT reaction FROM chapter_reactions WHERE chapter_id = ? AND actor_key = ? LIMIT 1')
+    .get(chapterId, actorKey) as unknown as { reaction: string } | undefined;
+
+  if (existing?.reaction === reaction) {
+    db.prepare('DELETE FROM chapter_reactions WHERE chapter_id = ? AND actor_key = ?').run(chapterId, actorKey);
+  } else {
+    db.prepare(`
+      INSERT INTO chapter_reactions (chapter_id, story_id, actor_key, reaction, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(chapter_id, actor_key) DO UPDATE SET
+        reaction = excluded.reaction,
+        updated_at = excluded.updated_at
+    `).run(chapterId, storyId, actorKey, reaction, nowIso());
+  }
+
+  return getChapterEngagement(chapterId, actorKey);
+}
+
+export function updateUserProfile(
+  userId: string,
+  patch: { displayName?: string; bio?: string },
+  expiresAt: string
+): AuthUser | null {
+  const current = db
+    .prepare('SELECT id, role, email, username, display_name, bio FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as unknown as {
+      id: string;
+      role: string;
+      email: string | null;
+      username: string | null;
+      display_name?: string | null;
+      bio?: string | null;
+    } | undefined;
+  if (!current) return null;
+
+  const nextName = patch.displayName !== undefined ? patch.displayName.trim() : current.display_name ?? '';
+  const nextBio = patch.bio !== undefined ? patch.bio.trim() : current.bio ?? '';
+  const ts = nowIso();
+
+  db.prepare('UPDATE users SET display_name = ?, bio = ?, updated_at = ? WHERE id = ?').run(
+    nextName,
+    nextBio,
+    ts,
+    userId
+  );
+
+  const role = normalizeUserRole(current.role);
+  return {
+    id: current.id,
+    role,
+    email: current.email,
+    username: current.username,
+    displayName: nextName || (role === 'admin' ? 'Admin' : current.username || current.email?.split('@')[0] || 'Reader'),
+    bio: nextBio,
+    expiresAt,
+  };
+}
+
+export function getAccountSummary(user: AuthUser, actorKey?: string | null): AccountSummary {
+  const safeActor = actorKey ?? '';
+  const rows = db
+    .prepare(`
+      SELECT
+        s.*,
+        COUNT(DISTINCT c.id) AS chapter_count,
+        COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0) AS total_words,
+        (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) AS view_count,
+        (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'like') AS like_count,
+        (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'dislike') AS dislike_count,
+        (SELECT sr.reaction FROM story_reactions sr WHERE sr.story_id = s.id AND sr.actor_key = ? LIMIT 1) AS user_reaction
+      FROM stories s
+      LEFT JOIN chapters c ON c.story_id = s.id
+      WHERE (? = 'admin' OR s.owner_id = ?)
+      GROUP BY s.id
+      ORDER BY view_count DESC, like_count DESC, s.updated_at DESC
+    `)
+    .all(safeActor, user.role, user.id) as unknown as StoryRow[];
+
+  const stories = rows.map(mapStory);
+  const totalViews = stories.reduce((sum, s) => sum + (s.viewCount ?? 0), 0);
+  const totalLikes = stories.reduce((sum, s) => sum + (s.likeCount ?? 0), 0);
+  const totalDislikes = stories.reduce((sum, s) => sum + (s.dislikeCount ?? 0), 0);
+  const publishedCount = stories.filter((s) => s.isPublished).length;
+
+  const likedRow = db
+    .prepare(`
+      SELECT COUNT(*) AS cnt
+      FROM story_reactions
+      WHERE actor_key LIKE ? AND reaction = 'like'
+    `)
+    .get(`user:${user.id}:%`) as unknown as { cnt: number };
+
+  return {
+    user,
+    stats: {
+      storyCount: stories.length,
+      publishedCount,
+      totalViews,
+      totalLikes,
+      totalDislikes,
+      likedStoriesCount: Number(likedRow?.cnt ?? 0),
+    },
+    stories,
+  };
+}
+
+

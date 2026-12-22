@@ -1,0 +1,315 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Driver.js editor tour — aligned with the editorial/slate + teal application theme. */
+.kk-driver.driver-popover {
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #ffffff;
+  color: #334155;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.22);
+  font-family: "Plus Jakarta Sans", system-ui, sans-serif;
+}
+
+.kk-driver.driver-popover .driver-popover-title {
+  color: #0f172a;
+  font-family: "Fraunces", Georgia, serif;
+  font-size: 16px;
+}
+
+.kk-driver.driver-popover .driver-popover-description {
+  color: #475569;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.kk-driver.driver-popover .driver-popover-progress-text {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.kk-driver.driver-popover .driver-popover-prev-btn,
+.kk-driver.driver-popover .driver-popover-next-btn,
+.kk-driver.driver-popover .driver-popover-close-btn {
+  border-radius: 6px;
+  text-shadow: none;
+  font-size: 12px;
+}
+
+.kk-driver.driver-popover .driver-popover-next-btn {
+  border: 1px solid #115e59;
+  background: #115e59;
+  color: #ffffff;
+}
+
+.kk-driver.driver-popover .driver-popover-prev-btn {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+}
+
+.kk-driver-dark.driver-popover {
+  border-color: #334155;
+  background: #111820;
+  color: #cbd5e1;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+
+.kk-driver-dark.driver-popover .driver-popover-title {
+  color: #f8fafc;
+}
+
+.kk-driver-dark.driver-popover .driver-popover-description,
+.kk-driver-dark.driver-popover .driver-popover-progress-text {
+  color: #94a3b8;
+}
+
+.kk-driver-dark.driver-popover .driver-popover-prev-btn {
+  border-color: #475569;
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+.kk-driver-dark.driver-popover .driver-popover-next-btn {
+  border-color: #0d9488;
+  background: #0d9488;
+}
+
+@theme {
+  --font-display: "Fraunces", Georgia, Cambria, serif;
+  --font-prose: "Source Serif 4", Georgia, Cambria, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@keyframes outline-draft-complete {
+  0%, 100% {
+    border-color: #cbd5e1;
+    box-shadow: 0 0 0 0 rgba(13, 148, 136, 0);
+  }
+  35% {
+    border-color: #0d9488;
+    box-shadow: 0 0 0 5px rgba(13, 148, 136, 0.22);
+  }
+  70% {
+    border-color: #14b8a6;
+    box-shadow: 0 0 0 2px rgba(20, 184, 166, 0.12);
+  }
+}
+
+.outline-draft-complete {
+  animation: outline-draft-complete 1.2s ease-in-out 2;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    background-color: #f8f9fa;
+    color: #0f172a;
+    transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  html.dark body {
+    background-color: #0b0f14;
+    color: #e5e9f0;
+  }
+
+  button,
+  a,
+  select,
+  input,
+  textarea {
+    &:focus-visible {
+      outline: 2px solid #0f766e;
+      outline-offset: 2px;
+    }
+  }
+}
+
+/* Custom subtle scrollbars for reading desk & chapter list */
+.studio-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.studio-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.25);
+  border-radius: 9999px;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(100, 116, 139, 0.45);
+}
+
+/* Editorial entrance animations */
+@keyframes kkCardRise {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes kkHeroReveal {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.kk-card-enter {
+  animation: kkCardRise 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.kk-hero-enter {
+  animation: kkHeroReveal 560ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes kkHeroDrift {
+  0% {
+    transform: scale(1.08) translate3d(-2.5%, -1.5%, 0);
+  }
+  50% {
+    transform: scale(1.14) translate3d(2.5%, 1.5%, 0);
+  }
+  100% {
+    transform: scale(1.08) translate3d(-2.5%, -1.5%, 0);
+  }
+}
+
+.kk-hero-drift {
+  animation: kkHeroDrift 26s ease-in-out infinite;
+  will-change: transform;
+}
+
+/* Archival Bookplate SVG Presentation */
+.kk-svg-plate {
+  position: relative;
+  border-radius: 0.75rem;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background:
+    radial-gradient(ellipse at 50% 0%, rgba(255, 255, 255, 0.92), rgba(241, 245, 249, 0.9) 70%, rgba(226, 232, 240, 0.75));
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 14px 32px -18px rgba(15, 23, 42, 0.28);
+  transition: transform 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.kk-svg-plate:hover {
+  transform: translateY(-2px);
+  border-color: rgba(15, 118, 110, 0.42);
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.08),
+    0 20px 38px -18px rgba(15, 118, 110, 0.26);
+}
+
+.kk-svg-plate-mat {
+  position: relative;
+  border-radius: 0.45rem;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #f8fafc;
+  box-shadow: inset 0 1px 5px rgba(15, 23, 42, 0.08);
+}
+
+html.dark .kk-svg-plate {
+  border-color: rgba(148, 163, 184, 0.22);
+  background:
+    radial-gradient(ellipse at 50% 0%, rgba(30, 41, 59, 0.9), rgba(15, 20, 26, 0.96) 75%);
+  box-shadow:
+    0 1px 3px rgba(0, 0, 0, 0.45),
+    0 18px 40px -18px rgba(0, 0, 0, 0.72);
+}
+
+html.dark .kk-svg-plate:hover {
+  border-color: rgba(45, 212, 191, 0.42);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.5),
+    0 22px 44px -18px rgba(15, 118, 110, 0.36);
+}
+
+html.dark .kk-svg-plate-mat {
+  border-color: rgba(148, 163, 184, 0.2);
+  background: #e9edf1;
+  box-shadow: inset 0 1px 8px rgba(15, 23, 42, 0.22);
+}
+
+html.dark .kk-svg-plate-mat img {
+  filter: brightness(0.94) contrast(1.03);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kk-card-enter,
+  .kk-hero-enter,
+  .kk-hero-drift,
+  .kk-svg-plate {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Print / Save as PDF Book Typesetting */
+.print-book {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 22mm 20mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #111827 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-book {
+    display: block !important;
+    color: #111827;
+    font-family: var(--font-prose);
+    font-size: 11.5pt;
+    line-height: 1.72;
+  }
+
+  .print-cover {
+    page-break-after: always;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: flex-start;
+    min-height: 220mm;
+  }
+
+  .print-chapter {
+    page-break-before: always;
+  }
+
+  .print-chapter:first-of-type {
+    page-break-before: auto;
+  }
+}

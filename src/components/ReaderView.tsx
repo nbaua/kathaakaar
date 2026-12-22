@@ -1,0 +1,281 @@
+import { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, ArrowRight, ArrowUp, Eye, Lock } from 'lucide-react';
+import type { AccessTier, Chapter, ReactionType } from '../types';
+import type { ReaderPreferences } from '../hooks/useReadAloud';
+import { ReactionBar } from './ReactionBar';
+import { RichTextView } from './RichTextView';
+
+interface ReaderViewProps {
+  chapter: Chapter;
+  accessTier: AccessTier;
+  freeChapterCount: number;
+  prevChapter: Chapter | null;
+  nextChapter: Chapter | null;
+  onSelectChapter: (chapterId: string) => void;
+  onReactToChapter: (reaction: ReactionType) => void;
+  reactingChapter?: boolean;
+  prefs: ReaderPreferences;
+  onScrollProgressChange: (progress: number) => void;
+  restoreRequest: { chapterId: string; scrollPct: number; nonce: number } | null;
+  onRestoreApplied: () => void;
+  onRequestSignIn: (reason?: string) => void;
+}
+
+const MEASURE_CLASSES: Record<ReaderPreferences['measure'], string> = {
+  narrow: 'max-w-[58ch]',
+  standard: 'max-w-[68ch]',
+  wide: 'max-w-[82ch]',
+};
+
+const FONT_SIZE_CLASSES: Record<number, string> = {
+  90: 'text-[0.95rem]',
+  100: 'text-[1.0625rem]',
+  115: 'text-[1.2rem]',
+  130: 'text-[1.375rem]',
+  150: 'text-[1.5625rem]',
+  175: 'text-[1.8125rem]',
+};
+
+const LINE_SPACING_CLASSES: Record<ReaderPreferences['lineSpacing'], string> = {
+  normal: 'leading-[1.6]',
+  relaxed: 'leading-[1.85]',
+  airy: 'leading-[2.15]',
+};
+
+export function ReaderView({
+  chapter,
+  accessTier,
+  freeChapterCount,
+  prevChapter,
+  nextChapter,
+  onSelectChapter,
+  onReactToChapter,
+  reactingChapter = false,
+  prefs,
+  onScrollProgressChange,
+  restoreRequest,
+  onRestoreApplied,
+  onRequestSignIn,
+}: ReaderViewProps) {
+  const scrollRef = useRef<HTMLElement | null>(null);
+  const [rulerY, setRulerY] = useState<number | null>(null);
+  const lastRestoredNonceRef = useRef<number | null>(null);
+
+  // Restore saved SQLite scroll position if targeted at this chapter, otherwise scroll to top on chapter switch
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (
+      restoreRequest &&
+      restoreRequest.chapterId === chapter.id &&
+      restoreRequest.nonce !== lastRestoredNonceRef.current
+    ) {
+      lastRestoredNonceRef.current = restoreRequest.nonce;
+      const pct = Math.max(0, Math.min(100, restoreRequest.scrollPct));
+      const raf = window.requestAnimationFrame(() => {
+        const node = scrollRef.current;
+        if (!node) return;
+        const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
+        if (maxScroll > 0 && pct > 0) {
+          node.scrollTo({ top: (pct / 100) * maxScroll, behavior: 'auto' });
+          onScrollProgressChange(pct);
+        } else {
+          node.scrollTo({ top: 0, behavior: 'auto' });
+          onScrollProgressChange(0);
+        }
+        onRestoreApplied();
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+
+    if (el) {
+      el.scrollTo({ top: 0, behavior: 'auto' });
+    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    onScrollProgressChange(0);
+  }, [chapter.id, restoreRequest, onRestoreApplied, onScrollProgressChange]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 0) {
+      onScrollProgressChange(100);
+      return;
+    }
+    onScrollProgressChange((el.scrollTop / maxScroll) * 100);
+  };
+
+  const scrollToTop = () => {
+    scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const readingMinutes = Math.max(1, Math.round(chapter.wordCount / 220));
+  const proseClasses = [
+    FONT_SIZE_CLASSES[prefs.fontScale] ?? FONT_SIZE_CLASSES[100],
+    LINE_SPACING_CLASSES[prefs.lineSpacing],
+    prefs.fontFamily === 'sans'
+      ? 'font-sans'
+      : prefs.fontFamily === 'spaced'
+      ? 'font-sans tracking-[0.04em] [word-spacing:0.18em]'
+      : 'font-prose',
+    prefs.paperTone === 'sepia'
+      ? 'text-[#2D2418] dark:text-[#EAE0D0]'
+      : 'text-slate-800 dark:text-slate-200',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const outerBg =
+    prefs.paperTone === 'sepia'
+      ? 'bg-[#EFE7D6] dark:bg-[#14110E]'
+      : 'bg-[#F8F9FA] dark:bg-[#0B0F14]';
+
+  const sheetBg =
+    prefs.paperTone === 'sepia'
+      ? 'border-[#DFD2BA] bg-[#F8F2E4] dark:border-[#322920] dark:bg-[#1C1814]'
+      : 'border-slate-200/80 bg-white dark:border-slate-800 dark:bg-[#11161D]';
+
+  const lockReason =
+    accessTier === 'premium'
+      ? 'This is a Premium story. Sign in with your email to read all chapters.'
+      : `The first ${freeChapterCount} ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free. Sign in with your email to unlock the rest of this Freemium story.`;
+
+  return (
+    <div className={`relative flex min-h-0 flex-1 flex-col ${outerBg}`}>
+      {/* Distraction-free scrollable reading surface */}
+      <article
+        ref={scrollRef}
+        onScroll={handleScroll}
+        onMouseMove={(e) => {
+          if (!prefs.focusRuler) return;
+          setRulerY(e.clientY);
+        }}
+        onMouseLeave={() => setRulerY(null)}
+        className="studio-scroll min-h-0 flex-1 overflow-y-auto px-5 py-10 sm:px-8 lg:px-12 lg:py-12"
+      >
+        <div
+          className={`mx-auto ${MEASURE_CLASSES[prefs.measure]} rounded-xl border px-7 py-10 transition-colors sm:px-12 sm:py-14 ${sheetBg}`}
+        >
+          <header className="mb-9 border-b border-slate-200/70 pb-6 dark:border-slate-800/80">
+            <p className="text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
+              Chapter {chapter.chapterOrder}
+              {chapter.kind === 'plot_twist' ? ' · Plot twist' : ''}
+              {chapter.kind === 'character_arc' ? ' · Character arc' : ''}
+              {!chapter.isLocked && (
+                <>
+                  <span className="mx-2" aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums">
+                    {chapter.wordCount.toLocaleString()} words
+                  </span>
+                  <span className="mx-2" aria-hidden="true">·</span>
+                  <span>{readingMinutes} min read</span>
+                  <span className="mx-2" aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 font-mono tabular-nums" title="Unique chapter views">
+                    <Eye className="h-3.5 w-3.5 text-slate-400" />
+                    {(chapter.viewCount ?? 0).toLocaleString()}
+                  </span>
+                </>
+              )}
+            </p>
+            <h1 className="mt-2 font-display text-3xl font-semibold leading-tight tracking-tight text-slate-900 text-balance sm:text-4xl dark:text-slate-50">
+              {chapter.title}
+            </h1>
+          </header>
+
+          {chapter.isLocked ? (
+            <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-300/90 bg-slate-50/70 px-6 py-14 text-center dark:border-slate-700 dark:bg-slate-900/40">
+              <div className="flex h-11 w-11 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                <Lock className="h-5 w-5" />
+              </div>
+              <h2 className="mt-4 font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+                {accessTier === 'premium' ? 'Premium chapter' : 'Sign in to continue reading'}
+              </h2>
+              <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                {lockReason}
+              </p>
+              <button
+                type="button"
+                onClick={() => onRequestSignIn(lockReason)}
+                className="mt-6 rounded-md bg-teal-800 px-5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
+              >
+                Sign in with Email
+              </button>
+            </div>
+          ) : (
+            <RichTextView content={chapter.content} className={proseClasses} bareTypography />
+          )}
+
+          {/* Live Chapter Reaction Bar */}
+          {!chapter.isLocked && (
+            <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-5 dark:border-slate-800/80">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Enjoyed this chapter?
+              </span>
+              <ReactionBar
+                views={chapter.viewCount ?? 0}
+                likes={chapter.likeCount ?? 0}
+                dislikes={chapter.dislikeCount ?? 0}
+                userReaction={chapter.userReaction ?? null}
+                onReact={onReactToChapter}
+                busy={reactingChapter}
+              />
+            </div>
+          )}
+
+          {/* Sleek Chapter Navigation Footer */}
+          <footer className={`${chapter.isLocked ? 'mt-12 border-t border-slate-200/70 pt-6 dark:border-slate-800/80' : 'mt-6 pt-4'} flex items-center justify-between gap-3 text-xs`}>
+            {prevChapter ? (
+              <button
+                type="button"
+                onClick={() => onSelectChapter(prevChapter.id)}
+                title={`Previous: ${prevChapter.title}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300/80 bg-white/80 px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Ch {prevChapter.chapterOrder}
+              </button>
+            ) : (
+              <span />
+            )}
+
+            <button
+              type="button"
+              onClick={scrollToTop}
+              aria-label="Scroll to top of chapter"
+              className="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium text-slate-500 transition-colors hover:bg-slate-200/60 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+              Top
+            </button>
+
+            {nextChapter ? (
+              <button
+                type="button"
+                onClick={() => onSelectChapter(nextChapter.id)}
+                title={`Next: ${nextChapter.title}`}
+                className="inline-flex items-center gap-1.5 rounded-md bg-teal-800 px-3 py-1.5 font-mono text-xs font-medium tabular-nums text-white transition-colors hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
+              >
+                Ch {nextChapter.chapterOrder}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            ) : (
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                End
+              </span>
+            )}
+          </footer>
+        </div>
+      </article>
+
+      {/* Optional Reading Ruler focus band */}
+      {prefs.focusRuler && rulerY !== null && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-x-0 z-20 h-14 -translate-y-1/2 border-y border-teal-700/20 bg-teal-500/[0.06] dark:border-teal-400/20 dark:bg-teal-400/[0.06]"
+          style={{ top: `${rulerY}px` }}
+        />
+      )}
+    </div>
+  );
+}

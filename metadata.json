@@ -1,0 +1,6 @@
+{
+  "name": "KathaaKaar",
+  "description": "AI-powered literary story studio with chapter generation, plot twists, character arcs, Monaco paragraph expansion, SQLite persistence, SVG illustrations, and book export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

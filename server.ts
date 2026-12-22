@@ -1,0 +1,1851 @@
+import 'dotenv/config';
+import express from 'express';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import { z } from 'zod';
+import {
+  addOutlineItem,
+  appendToChapterWithRevision,
+  authenticateStaff,
+  createChapter,
+  createEmailLoginCode,
+  createSession,
+  createStory,
+  deleteChapter,
+  deleteOutlineItem,
+  deletePrompt,
+  deleteSession,
+  deleteStory,
+  disconnectOpenRouter,
+  disconnectGemini,
+  getAccountSummary,
+  getChapterById,
+  getOpenRouterSettingsRow,
+  getGeminiSettingsRow,
+  getOutlineItem,
+  getReadingProgress,
+  getSessionUser,
+  getStoryDetail,
+  linkOutlineItemToChapter,
+  listChapterRevisions,
+  listOutline,
+  listPrompts,
+  listStories,
+  mergeChapterIntoTarget,
+  parseSelectedModelsJson,
+  recordChapterView,
+  recordStoryView,
+  replaceOutline,
+  reorderOutline,
+  resequenceChapters,
+  restoreChapterRevision,
+  saveOpenRouterConnection,
+  splitChapterAtLine,
+  saveGeminiApiKey,
+  saveGenerationRating,
+  savePrompt,
+  toggleChapterReaction,
+  toggleStoryReaction,
+  touchPrompt,
+  updateChapter,
+  updateOpenRouterSelectedModels,
+  updateOutlineItem,
+  updateStory,
+  updateUserProfile,
+  upsertReadingProgress,
+  verifyEmailLoginCode,
+} from './server/db.ts';
+import {
+  AIError,
+  brainstormNextPaths,
+  continueStoryContent,
+  generateBookOutline,
+  generateStoryContent,
+  generateSvgPlate,
+  runParagraphTool,
+} from './server/gemini.ts';
+import {
+  OpenRouterError,
+  fetchOpenRouterFreeModels,
+} from './server/openrouter.ts';
+import {
+  COVER_OPTIONS,
+  OPENROUTER_PREFIX,
+  getFreeChapterCount,
+  isOpenRouterModelId,
+} from './src/types.ts';
+import type {
+  AuthUser,
+  OpenRouterConfigState,
+  OpenRouterModelOption,
+} from './src/types.ts';
+
+const SESSION_COOKIE = 'kk_session';
+const READER_SID_COOKIE = 'kk_reader_sid';
+const SESSION_COOKIE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
+const READER_SID_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+function parseCookies(header?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!header) return result;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function getCookieOptions(req: express.Request, maxAge: number): express.CookieOptions {
+  const isHttps = req.secure || String(req.headers['x-forwarded-proto'] ?? '').includes('https');
+  return {
+    httpOnly: true,
+    sameSite: isHttps ? 'none' : 'lax',
+    secure: isHttps,
+    path: '/',
+    maxAge,
+  };
+}
+
+function getAuthUserFromReq(req: express.Request): AuthUser | null {
+  return (req as express.Request & { user?: AuthUser | null }).user ?? null;
+}
+
+function getOrCreateReaderSessionKey(req: express.Request, res: express.Response): string {
+  const user = getAuthUserFromReq(req);
+  if (user) return `user:${user.id}`;
+  const cookies = parseCookies(req.headers.cookie);
+  const existing = cookies[READER_SID_COOKIE];
+  if (existing && /^[a-zA-Z0-9_-]{12,64}$/.test(existing)) {
+    return `anon:${existing}`;
+  }
+  const sid = crypto.randomBytes(16).toString('hex');
+  res.cookie(READER_SID_COOKIE, sid, getCookieOptions(req, READER_SID_MAX_AGE_MS));
+  return `anon:${sid}`;
+}
+
+function getClientIpHash(req: express.Request): string {
+  const rawForwarded = req.headers['x-forwarded-for'];
+  const firstForwarded =
+    typeof rawForwarded === 'string'
+      ? rawForwarded.split(',')[0]?.trim()
+      : Array.isArray(rawForwarded)
+      ? rawForwarded[0]?.trim()
+      : '';
+  const rawIp = (firstForwarded || req.ip || req.socket.remoteAddress || 'unknown')
+    .replace(/^::ffff:/, '')
+    .trim();
+  return crypto.createHash('sha256').update(`kk-ip-salt-v1:${rawIp}`).digest('hex').slice(0, 24);
+}
+
+function getActorKey(req: express.Request): string {
+  const ipHash = getClientIpHash(req);
+  const user = getAuthUserFromReq(req);
+  if (user) {
+    // Logged-in user: credentials (user ID) + hashed IP
+    return `user:${user.id}:${ipHash}`;
+  }
+  // Anonymous visitor: hashed IP only
+  return `anon:${ipHash}`;
+}
+
+function requireAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const user = getAuthUserFromReq(req);
+  if (!user) {
+    res.status(401).json({
+      error: 'Please sign in as admin to edit stories or manage settings.',
+      code: 'AUTH_REQUIRED',
+      retryable: false,
+    });
+    return;
+  }
+  if (user.role !== 'admin') {
+    res.status(403).json({
+      error: 'Admin access is required to edit stories or manage settings.',
+      code: 'ADMIN_REQUIRED',
+      retryable: false,
+    });
+    return;
+  }
+  next();
+}
+
+function requireWriterOrAdmin(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const user = getAuthUserFromReq(req);
+  if (!user) {
+    res.status(401).json({
+      error: 'Please sign in as a writer or admin to create or edit stories.',
+      code: 'AUTH_REQUIRED',
+      retryable: false,
+    });
+    return;
+  }
+  if (user.role !== 'admin' && user.role !== 'writer') {
+    res.status(403).json({
+      error: 'Writer or admin access is required for this action.',
+      code: 'WRITER_REQUIRED',
+      retryable: false,
+    });
+    return;
+  }
+  next();
+}
+
+function ensureCanManageStory(
+  req: express.Request,
+  res: express.Response,
+  storyId: string
+): ReturnType<typeof getStoryDetail> {
+  const user = getAuthUserFromReq(req);
+  if (!user) {
+    res.status(401).json({
+      error: 'Please sign in as a writer or admin to manage this story.',
+      code: 'AUTH_REQUIRED',
+      retryable: false,
+    });
+    return null;
+  }
+  const story = getStoryDetail(storyId);
+  if (!story) {
+    res.status(404).json({
+      error: 'Story not found.',
+      code: 'NOT_FOUND',
+      retryable: false,
+    });
+    return null;
+  }
+  const isOwner = user.role === 'writer' && Boolean(story.ownerId) && story.ownerId === user.id;
+  if (user.role !== 'admin' && !isOwner) {
+    res.status(403).json({
+      error: 'You can only edit or delete stories you created.',
+      code: 'NOT_OWNER',
+      retryable: false,
+    });
+    return null;
+  }
+  return story;
+}
+
+function ensureCanManageChapter(
+  req: express.Request,
+  res: express.Response,
+  chapterId: string
+): ReturnType<typeof getChapterById> {
+  const chapter = getChapterById(chapterId);
+  if (!chapter) {
+    res.status(404).json({
+      error: 'Chapter not found.',
+      code: 'NOT_FOUND',
+      retryable: false,
+    });
+    return null;
+  }
+  const allowedStory = ensureCanManageStory(req, res, chapter.storyId);
+  if (!allowedStory) return null;
+  return chapter;
+}
+
+const PORT = Number(process.env.PORT ?? 3000);
+const isProduction = process.env.NODE_ENV === 'production';
+
+const UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+const MAX_COVER_BYTES = 3 * 1024 * 1024; // 3 MB
+const SAFE_UPLOAD_FILENAME = /^cover_[a-zA-Z0-9-]+\.(png|jpg|webp|gif)$/;
+const EXT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+};
+
+function detectImageExtension(buf: Buffer): 'png' | 'jpg' | 'webp' | 'gif' | null {
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'jpg';
+  }
+  if (
+    buf.length >= 4 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38
+  ) {
+    return 'gif';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
+}
+
+const safeCoverImageSchema = z
+  .string()
+  .max(500)
+  .refine(
+    (val) => {
+      if (!val) return true;
+      if (val.startsWith('/src/assets/images/')) return !val.includes('..');
+      if (val.startsWith('/api/uploads/')) {
+        return SAFE_UPLOAD_FILENAME.test(val.slice('/api/uploads/'.length));
+      }
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'Cover image must be a built-in cover, an uploaded image, or an HTTP(S) image URL.' }
+  );
+
+const coverUploadSchema = z.object({
+  dataUrl: z.string().min(20, 'No image data received.').max(5_000_000, 'Image file is too large.'),
+});
+
+const BUILT_IN_COVERS_PATH = path.resolve(process.cwd(), 'data', 'built-in-covers.json');
+
+function readBuiltInCovers(): { label: string; path: string }[] {
+  try {
+    if (fs.existsSync(BUILT_IN_COVERS_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(BUILT_IN_COVERS_PATH, 'utf8'));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // Fall back to the shipped editions if the settings file is unreadable.
+  }
+  return COVER_OPTIONS.map((cover) => ({ ...cover }));
+}
+
+function writeBuiltInCovers(covers: { label: string; path: string }[]): void {
+  fs.mkdirSync(path.dirname(BUILT_IN_COVERS_PATH), { recursive: true });
+  fs.writeFileSync(BUILT_IN_COVERS_PATH, JSON.stringify(covers, null, 2), 'utf8');
+}
+
+const builtInCoverSchema = z.object({
+  label: z.string().trim().min(1).max(80),
+  path: z.string().trim().max(500),
+});
+const builtInCoversSchema = z.array(builtInCoverSchema).max(100);
+
+const audienceEnum = z.enum(['Children', 'Young Adult', 'Adult', 'Academic', 'General']);
+const styleEnum = z.enum(['Formal', 'Conversational', 'Narrative', 'Descriptive', 'Persuasive']);
+const lengthEnum = z.enum([
+  'Too Short (150 - 300 words)',
+  'Short (300 - 600 words)',
+  'Medium (600 - 900 words)',
+  'Long (900 - 1200 words)',
+  'Too Long (1200 - 1500 words)',
+]);
+const chapterKindEnum = z.enum(['chapter', 'plot_twist', 'character_arc']);
+
+const accessTierEnum = z.enum(['free', 'freemium', 'premium']);
+
+const coverCropSchema = z.object({
+  zoom: z.number().min(1).max(2.5),
+  x: z.number().min(0).max(100),
+  y: z.number().min(0).max(100),
+});
+
+const createStorySchema = z.object({
+  title: z.string().trim().min(1, 'Story title is required.').max(180),
+  synopsis: z.string().max(1500).optional(),
+  coverImage: safeCoverImageSchema.optional(),
+  coverCrop: coverCropSchema.optional(),
+  genre: z.string().trim().max(80).optional(),
+  authorName: z.string().trim().max(120).optional(),
+  authorBio: z.string().max(800).optional(),
+  characterDetails: z.string().max(4000).default(''),
+  settingAtmosphere: z.string().max(3000).optional(),
+  targetAudience: audienceEnum.default('General'),
+  writingStyle: styleEnum.default('Descriptive'),
+  storyLength: lengthEnum.default('Too Long (1200 - 1500 words)'),
+  language: z.string().trim().min(1).max(60).default('English'),
+  aiModel: z.string().trim().min(1).max(80).default('gemini-helium'),
+  accessTier: accessTierEnum.default('free'),
+  isPublished: z.boolean().optional(),
+});
+
+const adminLoginSchema = z.object({
+  username: z.string().trim().min(1, 'Username is required.').max(100),
+  password: z.string().min(1, 'Password is required.').max(200),
+});
+
+const requestCodeSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.').max(180),
+});
+
+const verifyCodeSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.').max(180),
+  code: z.string().trim().regex(/^\d{4}$/, 'Enter the 4-digit code.'),
+});
+
+const readingProgressSchema = z.object({
+  chapterId: z.string().trim().min(1).max(120).nullable().optional(),
+  scrollPct: z.number().min(0).max(100),
+});
+
+const reactionSchema = z.object({
+  reaction: z.enum(['like', 'dislike']),
+});
+
+const updateProfileSchema = z.object({
+  displayName: z.string().trim().min(1, 'Display name cannot be empty.').max(120).optional(),
+  bio: z.string().max(800).optional(),
+});
+
+const updateStorySchema = z.object({
+  title: z.string().trim().min(1, 'Story title is required.').max(180).optional(),
+  synopsis: z.string().max(1500).optional(),
+  coverImage: safeCoverImageSchema.optional(),
+  coverCrop: coverCropSchema.optional(),
+  genre: z.string().trim().max(80).optional(),
+  authorName: z.string().trim().max(120).optional(),
+  authorBio: z.string().max(800).optional(),
+  characterDetails: z.string().max(4000).optional(),
+  settingAtmosphere: z.string().max(3000).optional(),
+  targetAudience: audienceEnum.optional(),
+  writingStyle: styleEnum.optional(),
+  storyLength: lengthEnum.optional(),
+  language: z.string().trim().min(1).max(60).optional(),
+  aiModel: z.string().trim().min(1).max(80).optional(),
+  accessTier: accessTierEnum.optional(),
+  isPublished: z.boolean().optional(),
+});
+
+const createChapterSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  content: z.string().max(250_000).default(''),
+  kind: chapterKindEnum.default('chapter'),
+});
+
+const updateChapterSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  content: z.string().max(250_000).optional(),
+  kind: chapterKindEnum.optional(),
+  saveRevisionNote: z.string().max(200).optional(),
+});
+
+const mergeSchema = z.object({
+  targetChapterId: z.string().trim().min(1),
+  deleteSource: z.boolean().default(true),
+});
+
+const splitSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  startLineNumber: z.number().int().min(2).max(250_000),
+  content: z.string().max(250_000),
+});
+
+const reorderSchema = z.object({
+  orderedIds: z.array(z.string().min(1)).min(1),
+});
+
+const promptSchema = z.object({
+  promptText: z.string().trim().min(3).max(4000),
+  mode: chapterKindEnum.default('chapter'),
+  label: z.string().trim().max(120).optional(),
+});
+
+const generateStorySchema = z.object({
+  storyId: z.string().trim().min(1),
+  prompt: z.string().trim().min(3, 'Please enter a writing prompt.').max(4000),
+  action: chapterKindEnum.default('chapter'),
+  language: z.string().trim().min(1).max(60).default('English'),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+  savePromptToLibrary: z.boolean().default(true),
+});
+
+const paragraphToolSchema = z.object({
+  storyId: z.string().trim().min(1),
+  mode: z.enum(['generator', 'expander']),
+  selectedText: z.string().trim().min(1, 'Select a passage or paragraph first.').max(15_000),
+  surroundingContext: z.string().max(10_000).default(''),
+  instruction: z.string().max(1000).default(''),
+  expansionDepth: z.enum(['gentle', 'rich', 'immersive']).default('rich'),
+  language: z.string().trim().min(1).max(60).default('English'),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+});
+
+const svgPlateSchema = z.object({
+  storyId: z.string().trim().min(1),
+  scenePrompt: z.string().trim().min(3).max(1000),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+});
+
+const continueStorySchema = z.object({
+  storyId: z.string().trim().min(1),
+  chapterId: z.string().trim().min(1).optional(),
+  destination: z.enum(['append', 'new_chapter']).default('append'),
+  direction: z.string().trim().min(3, 'Enter a continuation prompt before continuing.').max(4000),
+  language: z.string().trim().min(1).max(60).default('English'),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+  savePromptToLibrary: z.boolean().default(true),
+});
+
+const brainstormSchema = z.object({
+  storyId: z.string().trim().min(1),
+  chapterId: z.string().trim().min(1).optional(),
+  language: z.string().trim().min(1).max(60).default('English'),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+});
+
+const generateOutlineSchema = z.object({
+  storyId: z.string().trim().min(1),
+  chapterCount: z.number().int().min(3).max(16).default(8),
+  language: z.string().trim().min(1).max(60).default('English'),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+  prompt: z.string().trim().max(4000).optional(),
+});
+
+const reorderOutlineSchema = z.object({
+  orderedIds: z.array(z.string().min(1)).min(1),
+});
+
+const populateOutlineSchema = z.object({
+  chapterCount: z.number().int().min(3).max(16),
+});
+
+const outlineItemCreateSchema = z.object({
+  title: z.string().trim().min(1).max(200),
+  arcStage: z.string().trim().max(80).optional(),
+  summary: z.string().max(2000).optional(),
+});
+
+const outlineItemUpdateSchema = outlineItemCreateSchema.partial();
+
+const draftOutlineSchema = z.object({
+  language: z.string().trim().min(1).max(60).default('English'),
+  model: z.string().trim().min(1).max(80).default('gemini-helium'),
+});
+
+const openRouterConnectSchema = z.object({
+  apiKey: z.string().trim().min(8, 'Please enter a valid OpenRouter API key.').max(300),
+});
+
+const openRouterModelSchema = z.object({
+  id: z.string().trim().min(1).max(200),
+  rawId: z.string().trim().min(1).max(200),
+  label: z.string().trim().min(1).max(200),
+  contextLength: z.number().int().positive().optional(),
+  isFree: z.literal(true).default(true),
+});
+
+const openRouterSelectionSchema = z.object({
+  selectedModels: z.array(openRouterModelSchema).max(500, 'Too many OpenRouter models were selected.'),
+});
+
+function getEffectiveOpenRouterAuth(): {
+  apiKey: string;
+  source: 'db' | 'none';
+  selectedModels: OpenRouterModelOption[];
+  lastSyncedAt: string | null;
+} {
+  const row = getOpenRouterSettingsRow();
+  const dbKey = row?.api_key?.trim() ?? '';
+  const selectedModels = row ? parseSelectedModelsJson(row.selected_models_json) : [];
+  const lastSyncedAt = row?.last_synced_at ?? null;
+
+  if (dbKey) {
+    return { apiKey: dbKey, source: 'db', selectedModels, lastSyncedAt };
+  }
+  return { apiKey: '', source: 'none', selectedModels: [], lastSyncedAt: null };
+}
+
+function buildOpenRouterConfigState(): OpenRouterConfigState {
+  const auth = getEffectiveOpenRouterAuth();
+  return {
+    connected: Boolean(auth.apiKey),
+    source: auth.source,
+    maskedKey: null,
+    selectedModels: auth.selectedModels,
+    lastSyncedAt: auth.lastSyncedAt,
+  };
+}
+
+function buildGeminiConfigState(): {
+  connected: boolean;
+  source: 'db' | 'none';
+  maskedKey: string | null;
+} {
+  const dbKey = getGeminiSettingsRow()?.api_key?.trim() ?? '';
+  const source = dbKey ? 'db' as const : 'none' as const;
+  return {
+    connected: Boolean(dbKey),
+    source,
+    maskedKey: null,
+  };
+}
+
+function resolveSupportedModel(requested: string): string {
+  if (isOpenRouterModelId(requested)) {
+    return requested;
+  }
+  const retired = new Set(['gemini-2.5-flash', 'gemini-2.5-pro']);
+  return retired.has(requested) ? 'gemini-helium' : requested;
+}
+
+function handleRouteError(res: express.Response, err: unknown): void {
+  if (err instanceof z.ZodError) {
+    res.status(400).json({
+      error: err.issues[0]?.message ?? 'Invalid request input.',
+      code: 'VALIDATION_ERROR',
+      retryable: false,
+    });
+    return;
+  }
+  if (err instanceof OpenRouterError) {
+    res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+      retryable: err.retryable,
+    });
+    return;
+  }
+  if (err instanceof AIError) {
+    res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+      retryable: err.retryable,
+    });
+    return;
+  }
+  console.error('Server error:', err);
+  res.status(500).json({
+    error: 'An unexpected server error occurred. Please try again.',
+    code: 'INTERNAL_ERROR',
+    retryable: true,
+  });
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '6mb' }));
+
+  // Attach authenticated user (if valid 6-hour SQLite session cookie exists)
+  app.use((req, _res, next) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const user = getSessionUser(cookies[SESSION_COOKIE]);
+    (req as express.Request & { user?: AuthUser | null }).user = user;
+    next();
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', database: 'sqlite' });
+  });
+
+  // Authentication Routes (6-hour SQLite sessions)
+  app.get('/api/auth/me', (req, res) => {
+    res.json({ user: getAuthUserFromReq(req) });
+  });
+
+  const handleStaffLogin = (req: express.Request, res: express.Response) => {
+    try {
+      const parsed = adminLoginSchema.parse(req.body);
+      const staff = authenticateStaff(parsed.username, parsed.password);
+      if (!staff) {
+        res.status(401).json({
+          error: 'Invalid username or password.',
+          code: 'INVALID_CREDENTIALS',
+          retryable: false,
+        });
+        return;
+      }
+      const { token, expiresAt } = createSession(staff.id);
+      res.cookie(SESSION_COOKIE, token, getCookieOptions(req, SESSION_COOKIE_MAX_AGE_MS));
+      res.json({ user: { ...staff, expiresAt } });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  };
+
+  app.post('/api/auth/admin-login', handleStaffLogin);
+  app.post('/api/auth/writer-login', handleStaffLogin);
+
+  app.post('/api/auth/request-code', (req, res) => {
+    try {
+      const parsed = requestCodeSchema.parse(req.body);
+      const { expiresAt } = createEmailLoginCode(parsed.email);
+      res.json({
+        sent: true,
+        email: parsed.email.toLowerCase(),
+        expiresAt,
+        mvpBypassHint: true,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/auth/verify-code', (req, res) => {
+    try {
+      const parsed = verifyCodeSchema.parse(req.body);
+      const user = verifyEmailLoginCode(parsed.email, parsed.code);
+      if (!user) {
+        res.status(401).json({
+          error: 'Invalid or expired 4-digit code. Request a new code or use 1111 for MVP access.',
+          code: 'INVALID_CODE',
+          retryable: false,
+        });
+        return;
+      }
+      const { token, expiresAt } = createSession(user.id);
+      res.cookie(SESSION_COOKIE, token, getCookieOptions(req, SESSION_COOKIE_MAX_AGE_MS));
+      res.json({ user: { ...user, expiresAt } });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    deleteSession(cookies[SESSION_COOKIE]);
+    res.clearCookie(SESSION_COOKIE, getCookieOptions(req, 0));
+    res.json({ ok: true });
+  });
+
+  // SQLite-backed reading session position tracking (works for both signed-in & anonymous readers)
+  app.get('/api/reading-progress/:storyId', (req, res) => {
+    try {
+      const sessionKey = getOrCreateReaderSessionKey(req, res);
+      const progress = getReadingProgress(sessionKey, req.params.storyId);
+      res.json({ progress });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/reading-progress/:storyId', (req, res) => {
+    try {
+      const parsed = readingProgressSchema.parse(req.body);
+      const story = getStoryDetail(req.params.storyId);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const sessionKey = getOrCreateReaderSessionKey(req, res);
+      const chapterId = parsed.chapterId ?? null;
+      const progress = upsertReadingProgress(
+        sessionKey,
+        req.params.storyId,
+        chapterId,
+        parsed.scrollPct
+      );
+      res.json({ progress });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Account Profile, Published Stories & Engagement Summary
+  app.get('/api/account/summary', (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({
+          error: 'Please sign in to view your account.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
+      res.json(getAccountSummary(user, getActorKey(req)));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/account/profile', (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({
+          error: 'Please sign in to update your profile.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
+      const parsed = updateProfileSchema.parse(req.body);
+      const updated = updateUserProfile(user.id, parsed, user.expiresAt);
+      if (!updated) {
+        res.status(404).json({ error: 'Account not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ user: updated });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Unique Views & Likes / Dislikes (deduped by credentials+IP when logged in, IP when anonymous)
+  app.post('/api/stories/:id/view', (req, res) => {
+    try {
+      const story = getStoryDetail(req.params.id);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json(recordStoryView(req.params.id, getActorKey(req)));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/reaction', (req, res) => {
+    try {
+      const story = getStoryDetail(req.params.id);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const parsed = reactionSchema.parse(req.body);
+      const stats = toggleStoryReaction(req.params.id, getActorKey(req), parsed.reaction);
+      res.json({ stats });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/chapters/:id/view', (req, res) => {
+    try {
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json(recordChapterView(chapter.id, chapter.storyId, getActorKey(req)));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/chapters/:id/reaction', (req, res) => {
+    try {
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const parsed = reactionSchema.parse(req.body);
+      const stats = toggleChapterReaction(chapter.id, chapter.storyId, getActorKey(req), parsed.reaction);
+      res.json({ stats });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/covers', (_req, res) => {
+    res.json({ covers: readBuiltInCovers() });
+  });
+
+  app.put('/api/covers', requireAdmin, (req, res) => {
+    try {
+      const parsed = builtInCoversSchema.parse(req.body?.covers);
+      writeBuiltInCovers(parsed);
+      res.json({ covers: parsed });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Cover Image Uploads (stored locally in data/uploads alongside SQLite — Writer or Admin)
+  app.post('/api/uploads/cover', requireWriterOrAdmin, (req, res) => {
+    try {
+      const parsed = coverUploadSchema.parse(req.body);
+      const match = parsed.dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) {
+        res.status(400).json({
+          error: 'Only PNG, JPG, WebP, or GIF image files are supported.',
+          code: 'INVALID_IMAGE_FORMAT',
+          retryable: false,
+        });
+        return;
+      }
+
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length === 0 || buffer.length > MAX_COVER_BYTES) {
+        res.status(400).json({
+          error: 'Cover image must be 3 MB or smaller.',
+          code: 'IMAGE_TOO_LARGE',
+          retryable: false,
+        });
+        return;
+      }
+
+      const detectedExt = detectImageExtension(buffer);
+      if (!detectedExt) {
+        res.status(400).json({
+          error: 'The uploaded file does not appear to be a valid PNG, JPG, WebP, or GIF image.',
+          code: 'INVALID_IMAGE_BYTES',
+          retryable: false,
+        });
+        return;
+      }
+
+      const filename = `cover_${crypto.randomUUID()}.${detectedExt}`;
+      const targetPath = path.resolve(UPLOADS_DIR, filename);
+      if (!targetPath.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload path.', code: 'BAD_PATH', retryable: false });
+        return;
+      }
+
+      fs.writeFileSync(targetPath, buffer);
+      res.status(201).json({
+        url: `/api/uploads/${filename}`,
+        filename,
+        sizeBytes: buffer.length,
+        storage: 'data/uploads',
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/uploads/cover', requireAdmin, (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      let filePath: string;
+      if (url.startsWith('/api/uploads/')) {
+        const rawName = url.slice('/api/uploads/'.length);
+        if (!SAFE_UPLOAD_FILENAME.test(rawName)) {
+          res.status(400).json({ error: 'Invalid uploaded cover filename.', code: 'INVALID_DELETE', retryable: false });
+          return;
+        }
+        filePath = path.resolve(UPLOADS_DIR, rawName);
+        if (!filePath.startsWith(UPLOADS_DIR + path.sep)) {
+          res.status(400).json({ error: 'Invalid upload path.', code: 'BAD_PATH', retryable: false });
+          return;
+        }
+      } else if (url.startsWith('/src/assets/images/')) {
+        const rawName = url.slice('/src/assets/images/'.length);
+        if (!rawName || rawName.includes('/') || rawName.includes('\\') || rawName.includes('..')) {
+          res.status(400).json({ error: 'Invalid built-in cover filename.', code: 'INVALID_DELETE', retryable: false });
+          return;
+        }
+        filePath = path.resolve(process.cwd(), 'src', 'assets', 'images', rawName);
+        const assetsDir = path.resolve(process.cwd(), 'src', 'assets', 'images');
+        if (!filePath.startsWith(assetsDir + path.sep)) {
+          res.status(400).json({ error: 'Invalid built-in cover path.', code: 'BAD_PATH', retryable: false });
+          return;
+        }
+      } else {
+        res.status(400).json({ error: 'Only managed cover files can be deleted.', code: 'INVALID_DELETE', retryable: false });
+        return;
+      }
+      if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/uploads/:filename', (req, res) => {
+    const rawName = String(req.params.filename ?? '');
+    if (!SAFE_UPLOAD_FILENAME.test(rawName)) {
+      res.status(404).json({ error: 'Image not found.', code: 'NOT_FOUND', retryable: false });
+      return;
+    }
+
+    const filePath = path.resolve(UPLOADS_DIR, rawName);
+    if (!filePath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Image not found.', code: 'NOT_FOUND', retryable: false });
+      return;
+    }
+
+    const ext = rawName.split('.').pop()?.toLowerCase() ?? '';
+    const mime = EXT_TO_MIME[ext] ?? 'application/octet-stream';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(filePath);
+  });
+
+  // OpenRouter Provider Configuration (API key kept strictly server-side — Admin only)
+  app.get('/api/providers/openrouter', requireWriterOrAdmin, (_req, res) => {
+    try {
+      res.json({ config: buildOpenRouterConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/providers/openrouter/connect', requireAdmin, async (req, res) => {
+    try {
+      const parsed = openRouterConnectSchema.parse(req.body);
+      const availableModels = await fetchOpenRouterFreeModels(parsed.apiKey);
+
+      const previous = getEffectiveOpenRouterAuth().selectedModels;
+      const availableByRawId = new Map(availableModels.map((m) => [m.rawId, m]));
+      const preserved = previous
+        .map((m) => availableByRawId.get(m.rawId))
+        .filter((m): m is OpenRouterModelOption => Boolean(m));
+
+      const nextSelected = preserved.length > 0 ? preserved : availableModels;
+      saveOpenRouterConnection(parsed.apiKey, nextSelected);
+
+      res.json({
+        config: buildOpenRouterConfigState(),
+        availableModels,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/providers/openrouter/models', requireAdmin, async (_req, res) => {
+    try {
+      const auth = getEffectiveOpenRouterAuth();
+      if (!auth.apiKey) {
+        res.status(400).json({
+          error: 'Connect your OpenRouter API key first to browse free models.',
+          code: 'OPENROUTER_KEY_MISSING',
+          retryable: false,
+        });
+        return;
+      }
+      const availableModels = await fetchOpenRouterFreeModels(auth.apiKey, {
+        skipValidation: true,
+      });
+      res.json({
+        availableModels,
+        config: buildOpenRouterConfigState(),
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/providers/openrouter/catalog', requireWriterOrAdmin, async (_req, res) => {
+    try {
+      const auth = getEffectiveOpenRouterAuth();
+      if (!auth.apiKey) {
+        res.status(400).json({
+          error: 'Connect your OpenRouter API key first to browse free models.',
+          code: 'OPENROUTER_KEY_MISSING',
+          retryable: false,
+        });
+        return;
+      }
+      const availableModels = await fetchOpenRouterFreeModels(auth.apiKey, {
+        skipValidation: true,
+      });
+      res.json({ availableModels, config: buildOpenRouterConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/providers/openrouter/models', requireAdmin, (req, res) => {
+    try {
+      const auth = getEffectiveOpenRouterAuth();
+      if (!auth.apiKey) {
+        res.status(400).json({
+          error: 'Connect your OpenRouter API key before selecting models.',
+          code: 'OPENROUTER_KEY_MISSING',
+          retryable: false,
+        });
+        return;
+      }
+      const parsed = openRouterSelectionSchema.parse(req.body);
+      const normalized: OpenRouterModelOption[] = parsed.selectedModels.map((m) => {
+        const rawId = m.rawId.trim();
+        return {
+          id: `${OPENROUTER_PREFIX}${rawId}`,
+          rawId,
+          label: m.label.trim(),
+          contextLength: m.contextLength,
+          isFree: true,
+        };
+      });
+      updateOpenRouterSelectedModels(normalized);
+      res.json({ config: buildOpenRouterConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/providers/openrouter', requireAdmin, (_req, res) => {
+    try {
+      disconnectOpenRouter();
+      res.json({ config: buildOpenRouterConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/providers/gemini', requireAdmin, (_req, res) => {
+    try {
+      res.json({ config: buildGeminiConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.put('/api/providers/gemini', requireAdmin, (req, res) => {
+    try {
+      const parsed = z.object({ apiKey: z.string().trim().min(8).max(300) }).parse(req.body);
+      saveGeminiApiKey(parsed.apiKey);
+      res.json({ config: buildGeminiConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/providers/gemini', requireAdmin, (_req, res) => {
+    try {
+      disconnectGemini();
+      res.json({ config: buildGeminiConfigState() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/ai/rating', requireWriterOrAdmin, (req, res) => {
+    try {
+      const parsed = z.object({
+        chapterId: z.string().trim().min(1),
+        model: z.string().trim().min(1).max(120),
+        rating: z.enum(['good', 'bad']),
+      }).parse(req.body);
+      const chapter = getChapterById(parsed.chapterId);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      if (!ensureCanManageStory(req, res, chapter.storyId)) return;
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({ error: 'Please sign in.', code: 'AUTH_REQUIRED', retryable: false });
+        return;
+      }
+      saveGenerationRating({
+        chapterId: chapter.id,
+        userId: user.id,
+        modelId: parsed.model,
+        rating: parsed.rating,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Stories
+  app.get('/api/stories', (req, res) => {
+    try {
+      res.json({ stories: listStories(getActorKey(req)) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories', requireWriterOrAdmin, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const parsed = createStorySchema.parse(req.body);
+      const story = createStory({
+        ...parsed,
+        ownerId: user.id,
+        authorName: parsed.authorName?.trim() || (user.role === 'writer' ? user.displayName || user.username || '' : ''),
+        isPublished: parsed.isPublished ?? true,
+      });
+      res.status(201).json({ story });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/stories/:id', (req, res) => {
+    try {
+      const story = getStoryDetail(req.params.id, getActorKey(req));
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+
+      const user = getAuthUserFromReq(req);
+      const freeCount = getFreeChapterCount(story.accessTier, story.chapters.length);
+
+      // Server-side paywall enforcement: never leak locked chapter prose to signed-out readers
+      const chapters = story.chapters.map((chapter, index) => {
+        const isLocked = !user && index >= freeCount;
+        if (isLocked) {
+          return {
+            ...chapter,
+            content: '',
+            isLocked: true,
+          };
+        }
+        return {
+          ...chapter,
+          isLocked: false,
+        };
+      });
+
+      res.json({
+        story: {
+          ...story,
+          freeChapterCount: freeCount,
+          chapters,
+        },
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/stories/:id', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageStory(req, res, req.params.id);
+      if (!existing) return;
+
+      const user = getAuthUserFromReq(req)!;
+      const parsed = updateStorySchema.parse(req.body);
+
+      // Published access-tier lock: once published, only admin can change Free/Freemium/Premium or unpublish
+      if (user.role !== 'admin' && existing.isPublished) {
+        if (parsed.accessTier !== undefined && parsed.accessTier !== existing.accessTier) {
+          res.status(403).json({
+            error: 'Only an admin can change the access tier of a published story.',
+            code: 'ACCESS_TIER_LOCKED',
+            retryable: false,
+          });
+          return;
+        }
+        if (parsed.isPublished === false) {
+          res.status(403).json({
+            error: 'Only an admin can unpublish a published story.',
+            code: 'PUBLISH_STATE_LOCKED',
+            retryable: false,
+          });
+          return;
+        }
+      }
+
+      const story = updateStory(req.params.id, parsed);
+      res.json({ story });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/stories/:id', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageStory(req, res, req.params.id);
+      if (!existing) return;
+      deleteStory(req.params.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Chapters (Story owner or Admin)
+  app.post('/api/stories/:id/chapters', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      const parsed = createChapterSchema.parse(req.body);
+      const chapter = createChapter(req.params.id, parsed.title, parsed.content, parsed.kind);
+      res.status(201).json({ chapter });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/chapters/:id', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageChapter(req, res, req.params.id);
+      if (!existing) return;
+      const parsed = updateChapterSchema.parse(req.body);
+      const chapter = updateChapter(req.params.id, parsed);
+      res.json({ chapter });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/chapters/:id', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageChapter(req, res, req.params.id);
+      if (!existing) return;
+      deleteChapter(req.params.id);
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/chapters/:sourceId/merge', requireWriterOrAdmin, (req, res) => {
+    try {
+      const source = ensureCanManageChapter(req, res, req.params.sourceId);
+      if (!source) return;
+      const parsed = mergeSchema.parse(req.body);
+      const result = mergeChapterIntoTarget(req.params.sourceId, parsed.targetChapterId, parsed.deleteSource);
+      if (!result) {
+        res.status(400).json({
+          error: 'Could not merge chapters. Choose a different chapter in the same story.',
+          code: 'MERGE_INVALID',
+          retryable: false,
+        });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/chapters/:sourceId/split', requireWriterOrAdmin, (req, res) => {
+    try {
+      const source = ensureCanManageChapter(req, res, req.params.sourceId);
+      if (!source) return;
+      const parsed = splitSchema.parse(req.body);
+      const result = splitChapterAtLine(
+        req.params.sourceId,
+        parsed.title,
+        parsed.startLineNumber,
+        parsed.content
+      );
+      if (!result) {
+        res.status(400).json({
+          error: 'Could not split chapter. The starting line must be in the second half of the chapter.',
+          code: 'SPLIT_INVALID',
+          retryable: false,
+        });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/reorder-chapters', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      const parsed = reorderSchema.parse(req.body);
+      const chapters = resequenceChapters(req.params.id, parsed.orderedIds);
+      res.json({ chapters });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/chapters/:id/revisions', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageChapter(req, res, req.params.id);
+      if (!existing) return;
+      res.json({ revisions: listChapterRevisions(req.params.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/chapters/:id/restore/:revisionId', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageChapter(req, res, req.params.id);
+      if (!existing) return;
+      const restored = restoreChapterRevision(req.params.id, req.params.revisionId);
+      if (!restored) {
+        res.status(404).json({ error: 'Revision not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ chapter: restored });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Saved Prompts (Writers & Admin)
+  app.get('/api/prompts', requireWriterOrAdmin, (_req, res) => {
+    try {
+      res.json({ prompts: listPrompts(30) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/prompts', requireWriterOrAdmin, (req, res) => {
+    try {
+      const parsed = promptSchema.parse(req.body);
+      const prompt = savePrompt(parsed.promptText, parsed.mode, parsed.label);
+      res.status(201).json({ prompt });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/prompts/:id/touch', requireWriterOrAdmin, (req, res) => {
+    try {
+      const prompt = touchPrompt(req.params.id);
+      if (!prompt) {
+        res.status(404).json({ error: 'Prompt not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ prompt });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/prompts/:id', requireWriterOrAdmin, (req, res) => {
+    try {
+      const ok = deletePrompt(req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Prompt not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // AI Endpoints (Story owner or Admin)
+  app.post('/api/ai/generate-story', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = generateStorySchema.parse(req.body);
+      const story = ensureCanManageStory(req, res, parsed.storyId);
+      if (!story) return;
+
+      const effectiveModel = resolveSupportedModel(parsed.model);
+      const generated = await generateStoryContent({
+        story,
+        recentChapters: story.chapters,
+        prompt: parsed.prompt,
+        action: parsed.action,
+        language: parsed.language,
+        model: effectiveModel,
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+      });
+
+      const createdChapter = createChapter(
+        story.id,
+        generated.suggestedTitle,
+        generated.content,
+        parsed.action
+      );
+      if (!createdChapter) {
+        throw new Error('Failed to save generated chapter to SQLite.');
+      }
+
+      // Persist selected language/model on the story so resuming restores exact state
+      updateStory(story.id, { language: parsed.language, aiModel: effectiveModel });
+
+      let savedPrompt = null;
+      if (parsed.savePromptToLibrary) {
+        savedPrompt = savePrompt(parsed.prompt, parsed.action);
+      }
+
+      const refreshedStory = getStoryDetail(story.id);
+      res.status(201).json({
+        chapter: createdChapter,
+        suggestedTitle: generated.suggestedTitle,
+        story: refreshedStory,
+        savedPrompt,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/ai/paragraph-tool', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = paragraphToolSchema.parse(req.body);
+      const story = ensureCanManageStory(req, res, parsed.storyId);
+      if (!story) return;
+
+      const effectiveModel = resolveSupportedModel(parsed.model);
+      const generatedText = await runParagraphTool({
+        story,
+        mode: parsed.mode,
+        selectedText: parsed.selectedText,
+        surroundingContext: parsed.surroundingContext,
+        instruction: parsed.instruction,
+        expansionDepth: parsed.expansionDepth,
+        language: parsed.language,
+        model: effectiveModel,
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+      });
+
+      res.json({
+        originalText: parsed.selectedText,
+        generatedText,
+        mode: parsed.mode,
+        model: effectiveModel,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/ai/svg-plate', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = svgPlateSchema.parse(req.body);
+      const story = ensureCanManageStory(req, res, parsed.storyId);
+      if (!story) return;
+
+      const svg = await generateSvgPlate({
+        story,
+        scenePrompt: parsed.scenePrompt,
+        model: resolveSupportedModel(parsed.model),
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+      });
+      res.json({ svg });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Continue Story (Story owner or Admin)
+  app.post('/api/ai/continue-story', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = continueStorySchema.parse(req.body);
+      const story = ensureCanManageStory(req, res, parsed.storyId);
+      if (!story) return;
+
+      const anchorChapter =
+        (parsed.chapterId ? story.chapters.find((c) => c.id === parsed.chapterId) : null) ??
+        story.chapters[story.chapters.length - 1] ??
+        null;
+
+      const effectiveModel = resolveSupportedModel(parsed.model);
+      const generated = await continueStoryContent({
+        story,
+        chapters: story.chapters,
+        anchorChapter,
+        destination: parsed.destination,
+        direction: parsed.direction,
+        language: parsed.language,
+        model: effectiveModel,
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+      });
+
+      let savedPrompt = null;
+      if (parsed.savePromptToLibrary && parsed.direction.trim().length >= 3) {
+        savedPrompt = savePrompt(parsed.direction.trim(), 'chapter');
+      }
+
+      updateStory(story.id, { language: parsed.language, aiModel: effectiveModel });
+
+      if (parsed.destination === 'append' && anchorChapter) {
+        const appended = appendToChapterWithRevision(
+          anchorChapter.id,
+          generated.content,
+          'Before Continue Story append'
+        );
+        if (!appended) {
+          throw new Error('Failed to append continuation to chapter.');
+        }
+        const refreshed = getStoryDetail(story.id);
+        res.json({
+          mode: 'append',
+          chapter: appended.chapter,
+          previousRevisionId: appended.previousRevisionId,
+          appendedText: generated.content,
+          suggestedTitle: appended.chapter.title,
+          story: refreshed,
+          savedPrompt,
+        });
+        return;
+      }
+
+      const createdChapter = createChapter(
+        story.id,
+        generated.suggestedTitle,
+        generated.content,
+        'chapter'
+      );
+      if (!createdChapter) {
+        throw new Error('Failed to save continued chapter.');
+      }
+      const outlineItem =
+        listOutline(story.id).find(
+          (item) => item.chapterOrder === createdChapter.chapterOrder && !item.draftedChapterId
+        ) ?? addOutlineItem(story.id, {
+          title: createdChapter.title,
+          arcStage: 'Continuing',
+          summary: parsed.direction.trim(),
+        });
+      if (outlineItem) {
+        linkOutlineItemToChapter(outlineItem.id, createdChapter.id);
+      }
+      const refreshed = getStoryDetail(story.id);
+      res.status(201).json({
+        mode: 'new_chapter',
+        chapter: createdChapter,
+        suggestedTitle: generated.suggestedTitle,
+        story: refreshed,
+        savedPrompt,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Brainstorm 3 next story paths (Story owner or Admin)
+  app.post('/api/ai/brainstorm-paths', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = brainstormSchema.parse(req.body);
+      const story = ensureCanManageStory(req, res, parsed.storyId);
+      if (!story) return;
+
+      const anchorChapter =
+        (parsed.chapterId ? story.chapters.find((c) => c.id === parsed.chapterId) : null) ??
+        story.chapters[story.chapters.length - 1] ??
+        null;
+
+      const paths = await brainstormNextPaths({
+        story,
+        anchorChapter,
+        language: parsed.language,
+        model: resolveSupportedModel(parsed.model),
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+      });
+      res.json({
+        paths,
+        anchorChapterTitle: anchorChapter?.title ?? null,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Book Outline CRUD & AI generation (Story owner or Admin)
+  app.get('/api/stories/:id/outline', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      res.json({ outline: listOutline(req.params.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/outline', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      const parsed = outlineItemCreateSchema.parse(req.body);
+      const item = addOutlineItem(req.params.id, parsed);
+      res.status(201).json({ item });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/outline/:itemId', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = getOutlineItem(req.params.itemId);
+      if (!existing) {
+        res.status(404).json({ error: 'Outline item not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const story = ensureCanManageStory(req, res, existing.storyId);
+      if (!story) return;
+      const parsed = outlineItemUpdateSchema.parse(req.body);
+      const item = updateOutlineItem(req.params.itemId, parsed);
+      res.json({ item });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/outline/:itemId', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = getOutlineItem(req.params.itemId);
+      if (!existing) {
+        res.status(404).json({ error: 'Outline item not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const story = ensureCanManageStory(req, res, existing.storyId);
+      if (!story) return;
+      deleteOutlineItem(req.params.itemId);
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/ai/generate-outline', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = generateOutlineSchema.parse(req.body);
+      const story = ensureCanManageStory(req, res, parsed.storyId);
+      if (!story) return;
+      const existingOutline = listOutline(story.id);
+      if (existingOutline.length === 0 && !parsed.prompt) {
+        res.status(400).json({
+          error: 'Enter a story prompt or populate blank chapter placeholders instead.',
+          code: 'OUTLINE_PROMPT_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
+
+      const items = await generateBookOutline({
+        story,
+        existingChapters: story.chapters,
+        chapterCount: parsed.chapterCount,
+        language: parsed.language,
+        model: resolveSupportedModel(parsed.model),
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+        prompt: parsed.prompt,
+      });
+      const outline = replaceOutline(story.id, items);
+      res.json({ outline });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/outline/placeholders', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      const parsed = populateOutlineSchema.parse(req.body);
+      const outline = replaceOutline(
+        story.id,
+        Array.from({ length: parsed.chapterCount }, (_, index) => ({
+          chapterOrder: index + 1,
+          title: `Chapter ${index + 1}`,
+          arcStage: 'Developing',
+          summary: '',
+        }))
+      );
+      res.json({ outline });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/outline/reorder', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      const parsed = reorderOutlineSchema.parse(req.body);
+      const outline = reorderOutline(story.id, parsed.orderedIds);
+      res.json({ outline });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/ai/outline/:itemId/draft', requireWriterOrAdmin, async (req, res) => {
+    try {
+      const parsed = draftOutlineSchema.parse(req.body);
+      const item = getOutlineItem(req.params.itemId);
+      if (!item) {
+        res.status(404).json({ error: 'Outline item not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const story = ensureCanManageStory(req, res, item.storyId);
+      if (!story) return;
+
+      const prompt = `Write Chapter ${item.chapterOrder} titled "${item.title}" (Arc stage: ${item.arcStage}).\n\nPlanned chapter summary:\n${item.summary}`;
+      const generated = await generateStoryContent({
+        story,
+        recentChapters: story.chapters,
+        prompt,
+        action: 'chapter',
+        language: parsed.language,
+        model: resolveSupportedModel(parsed.model),
+        openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
+      });
+
+      const chapter = createChapter(story.id, item.title || generated.suggestedTitle, generated.content, 'chapter');
+      if (!chapter) {
+        throw new Error('Failed to save drafted outline chapter.');
+      }
+      linkOutlineItemToChapter(item.id, chapter.id);
+      const refreshedStory = getStoryDetail(story.id);
+      const outline = listOutline(story.id);
+      res.status(201).json({ chapter, story: refreshedStory, outline });
+    } catch (err) {
+      console.error(`Outline draft failed for item ${req.params.itemId}:`, err);
+      handleRouteError(res, err);
+    }
+  });
+
+  // Catch-all for unknown /api routes
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.', code: 'NOT_FOUND', retryable: false });
+  });
+
+  // Malformed JSON error middleware
+  app.use((err: Error, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Invalid JSON request payload.', code: 'BAD_JSON', retryable: false });
+      return;
+    }
+    next(err);
+  });
+
+  // Frontend mounting
+  if (!isProduction) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.resolve(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`KathaaKaar server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start KathaaKaar server:', err);
+  process.exit(1);
+});
