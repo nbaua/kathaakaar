@@ -26,6 +26,7 @@ interface OutlineDrawerProps {
     refreshedStory: StoryDetail,
     navigation: DraftNavigationChoice
   ) => void;
+  onStorySynced?: (refreshedStory: StoryDetail) => void;
   onJumpToChapter: (chapterId: string) => void;
   onClose: () => void;
 }
@@ -56,11 +57,13 @@ export function OutlineDrawer({
   aiModel,
   promptText = '',
   onDraftCreated,
+  onStorySynced,
   onJumpToChapter,
   onClose,
 }: OutlineDrawerProps) {
   const [items, setItems] = useState<OutlineItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [chapterCount, setChapterCount] = useState(9);
   const [generating, setGenerating] = useState(false);
   const [draftingId, setDraftingId] = useState<string | null>(null);
@@ -74,6 +77,7 @@ export function OutlineDrawer({
   const [newSummary, setNewSummary] = useState('');
   const [error, setError] = useState<{ message: string; code?: string; retryable?: boolean } | null>(null);
   const [confirmRegen, setConfirmRegen] = useState(false);
+  const [confirmDeleteItem, setConfirmDeleteItem] = useState<OutlineItem | null>(null);
   const [outlinePrompt, setOutlinePrompt] = useState(promptText);
   const [pendingDraftNavigation, setPendingDraftNavigation] = useState<{
     chapter: Chapter;
@@ -82,6 +86,12 @@ export function OutlineDrawer({
   const [rememberDraftNavigation, setRememberDraftNavigation] = useState(true);
   const [completedDraftId, setCompletedDraftId] = useState<string | null>(null);
   const [draftFailureHistory, setDraftFailureHistory] = useState<DraftFailureHistoryEntry[]>([]);
+
+  const chaptersSignature = story.chapters
+    .map((c) => `${c.id}:${c.chapterOrder}:${c.title}`)
+    .join('|');
+  const draftedCount = items.filter((item) => Boolean(item.draftedChapterId)).length;
+  const plannedCount = items.length - draftedCount;
 
   useEffect(() => {
     try {
@@ -168,9 +178,27 @@ export function OutlineDrawer({
     return () => window.removeEventListener('beforeunload', preventUnload);
   }, [draftingId]);
 
+  const syncNow = async (includeStory = true) => {
+    setSyncing(true);
+    try {
+      const [outlineRes, storyRes] = await Promise.all([
+        api.listOutline(story.id),
+        includeStory ? api.getStory(story.id) : Promise.resolve(null),
+      ]);
+      setItems(outlineRes.outline);
+      if (storyRes?.story && onStorySynced) {
+        onStorySynced(storyRes.story);
+      }
+    } catch {
+      // Keep current state if background sync fails
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    setLoading((prev) => (items.length === 0 ? true : prev));
     api
       .listOutline(story.id)
       .then((res) => {
@@ -190,7 +218,7 @@ export function OutlineDrawer({
     return () => {
       active = false;
     };
-  }, [story.id]);
+  }, [story.id, chaptersSignature]);
 
   const runGenerateOutline = async () => {
     if (!outlinePrompt.trim()) {
@@ -204,20 +232,24 @@ export function OutlineDrawer({
     setError(null);
     setGenerating(true);
     try {
-      const { outline } = await api.generateOutline({
+      const res = await api.generateOutline({
         storyId: story.id,
         chapterCount,
         language,
         model: aiModel,
         prompt: outlinePrompt.trim() || undefined,
       });
-      setItems(outline);
+      setItems(res.outline);
+      if (res.story && onStorySynced) {
+        onStorySynced(res.story);
+      }
     } catch (err) {
       setError({
         message: err instanceof Error ? err.message : 'Outline generation failed.',
         code: err instanceof ApiError ? err.code : undefined,
         retryable: err instanceof ApiError ? err.retryable : true,
       });
+      void syncNow(true);
     } finally {
       setGenerating(false);
     }
@@ -260,6 +292,8 @@ export function OutlineDrawer({
         code: err instanceof ApiError ? err.code : undefined,
         retryable: err instanceof ApiError ? err.retryable : true,
       });
+      // Reconcile both outline and chapters with committed SQLite state after any failure/timeout
+      void syncNow(true);
     } finally {
       setDraftingId(null);
     }
@@ -274,40 +308,63 @@ export function OutlineDrawer({
 
   const saveEdit = async (itemId: string) => {
     try {
-      const { item } = await api.updateOutlineItem(itemId, {
+      const res = await api.updateOutlineItem(itemId, {
         title: editTitle.trim(),
         arcStage: editStage.trim(),
         summary: editSummary.trim(),
       });
-      setItems((prev) => prev.map((it) => (it.id === item.id ? item : it)));
+      if (res.outline) {
+        setItems(res.outline);
+      } else {
+        setItems((prev) => prev.map((it) => (it.id === res.item.id ? res.item : it)));
+      }
+      if (res.story && onStorySynced) {
+        onStorySynced(res.story);
+      }
       setEditingId(null);
     } catch (err) {
       setError({ message: err instanceof Error ? err.message : 'Could not update outline item.' });
     }
   };
 
-  const handleDelete = async (itemId: string) => {
+  const performDelete = async (itemId: string) => {
+    setConfirmDeleteItem(null);
     try {
-      await api.deleteOutlineItem(itemId);
-      setItems((prev) =>
-        prev
-          .filter((it) => it.id !== itemId)
-          .map((it, idx) => ({ ...it, chapterOrder: idx + 1 }))
-      );
+      const res = await api.deleteOutlineItem(itemId);
+      if (res.outline) {
+        setItems(res.outline);
+      } else {
+        setItems((prev) =>
+          prev
+            .filter((it) => it.id !== itemId)
+            .map((it, idx) => ({ ...it, chapterOrder: idx + 1 }))
+        );
+      }
+      if (res.story && onStorySynced) {
+        onStorySynced(res.story);
+      }
     } catch (err) {
       setError({ message: err instanceof Error ? err.message : 'Could not remove outline item.' });
     }
   };
 
+  const handleDelete = (item: OutlineItem) => {
+    if (item.draftedChapterId) {
+      setConfirmDeleteItem(item);
+      return;
+    }
+    void performDelete(item.id);
+  };
+
   const handleAdd = async () => {
     if (!newTitle.trim()) return;
     try {
-      const { item } = await api.addOutlineItem(story.id, {
+      const res = await api.addOutlineItem(story.id, {
         title: newTitle.trim(),
         arcStage: newStage.trim() || 'Developing',
         summary: newSummary.trim(),
       });
-      setItems((prev) => [...prev, item]);
+      setItems(res.outline ?? [...items, res.item]);
       setNewTitle('');
       setNewSummary('');
       setAdding(false);
@@ -319,8 +376,11 @@ export function OutlineDrawer({
   const handlePopulatePlaceholders = async () => {
     setError(null);
     try {
-      const { outline } = await api.populateOutlinePlaceholders(story.id, chapterCount);
-      setItems(outline);
+      const res = await api.populateOutlinePlaceholders(story.id, chapterCount);
+      setItems(res.outline);
+      if (res.story && onStorySynced) {
+        onStorySynced(res.story);
+      }
     } catch (err) {
       setError({ message: err instanceof Error ? err.message : 'Could not populate outline placeholders.' });
     }
@@ -330,13 +390,18 @@ export function OutlineDrawer({
     const index = items.findIndex((item) => item.id === itemId);
     const nextIndex = direction === 'up' ? index - 1 : index + 1;
     if (index < 0 || nextIndex < 0 || nextIndex >= items.length) return;
+    const prevItems = items;
     const reordered = [...items];
     [reordered[index], reordered[nextIndex]] = [reordered[nextIndex], reordered[index]];
     setItems(reordered);
     try {
       const res = await api.reorderOutline(story.id, reordered.map((item) => item.id));
       setItems(res.outline);
+      if (res.story && onStorySynced) {
+        onStorySynced(res.story);
+      }
     } catch (err) {
+      setItems(prevItems);
       setError({ message: err instanceof Error ? err.message : 'Could not reorder outline.' });
     }
   };
@@ -428,17 +493,37 @@ export function OutlineDrawer({
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               {story.title}
+              {items.length > 0 && (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums">
+                    {draftedCount} drafted · {plannedCount} planned
+                  </span>
+                </>
+              )}
             </p>
           </div>
-          <button
-            type="button"
-            disabled={draftingId !== null}
-            onClick={onClose}
-            aria-label="Close outline"
-            className="rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={draftingId !== null || syncing}
+              onClick={() => void syncNow(true)}
+              aria-label="Sync outline with chapters"
+              title="Re-sync outline and chapters"
+              className="rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              disabled={draftingId !== null}
+              onClick={onClose}
+              aria-label="Close outline"
+              className="rounded-md p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Action Strip */}
@@ -691,7 +776,7 @@ export function OutlineDrawer({
                           </button>
                           <button
                             type="button"
-                            onClick={() => void handleDelete(item.id)}
+                            onClick={() => handleDelete(item)}
                             aria-label="Delete outline beat"
                             className="rounded p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/60 dark:hover:text-red-400"
                           >
@@ -785,12 +870,24 @@ export function OutlineDrawer({
       {confirmRegen && (
         <ConfirmDialog
           title="Hey, are you sure?"
-          message="Replacing the outline will overwrite your current chapter beats with a freshly generated plan."
+          message="Replacing the outline will update your planned beats while keeping already-drafted chapters linked."
           confirmLabel="Replace Outline"
           destructive={false}
           busy={generating}
           onConfirm={() => void runGenerateOutline()}
           onCancel={() => setConfirmRegen(false)}
+        />
+      )}
+
+      {confirmDeleteItem && (
+        <ConfirmDialog
+          title="Delete outline chapter?"
+          message={`"${confirmDeleteItem.title}" is linked to a drafted chapter. Removing it will also delete that chapter from your story so the outline and chapters stay in sync.`}
+          confirmLabel="Delete Both"
+          destructive
+          busy={false}
+          onConfirm={() => void performDelete(confirmDeleteItem.id)}
+          onCancel={() => setConfirmDeleteItem(null)}
         />
       )}
     </>

@@ -4,6 +4,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Eye,
   Lock,
   Plus,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { AuthorTooltip } from './AuthorTooltip';
 import { CoverImage } from './CoverImage';
+import type { RecentReadEntry } from '../utils/recentReads';
 import type { AccessTier, Story } from '../types';
 
 interface LibraryViewProps {
@@ -24,10 +26,13 @@ interface LibraryViewProps {
   canCreateStory: boolean;
   canManageStory: (story: Story) => boolean;
   isAuthenticated: boolean;
-  onOpenStory: (storyId: string) => void;
+  recentReads?: RecentReadEntry[];
+  onOpenStory: (storyId: string, chapterId?: string) => void;
   onCreateNew: () => void;
   onDeleteStory: (storyId: string, title: string) => void;
 }
+
+type SortOption = 'newest' | 'views' | 'likes' | 'longest' | 'title';
 
 const PAGE_SIZE = 6;
 
@@ -49,6 +54,7 @@ export function LibraryView({
   canCreateStory,
   canManageStory,
   isAuthenticated,
+  recentReads = [],
   onOpenStory,
   onCreateNew,
   onDeleteStory,
@@ -85,7 +91,19 @@ export function LibraryView({
   const [genreFilter, setGenreFilter] = useState('');
   const [languageFilter, setLanguageFilter] = useState('');
   const [tierFilter, setTierFilter] = useState<'' | AccessTier>('');
+  const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [page, setPage] = useState(1);
+
+  const resumeItems = useMemo(() => {
+    const storyMap = new Map(stories.map((s) => [s.id, s]));
+    return recentReads
+      .map((entry) => {
+        const story = storyMap.get(entry.storyId);
+        return story ? { entry, story } : null;
+      })
+      .filter((item): item is { entry: RecentReadEntry; story: Story } => item !== null)
+      .slice(0, 3);
+  }, [recentReads, stories]);
 
   const availableGenres = useMemo(
     () =>
@@ -100,7 +118,7 @@ export function LibraryView({
 
   const filteredStories = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return stories.filter((s) => {
+    const matched = stories.filter((s) => {
       if (genreFilter && s.genre !== genreFilter) return false;
       if (languageFilter && s.language !== languageFilter) return false;
       if (tierFilter && s.accessTier !== tierFilter) return false;
@@ -110,13 +128,34 @@ export function LibraryView({
       }
       return true;
     });
-  }, [stories, searchQuery, genreFilter, languageFilter, tierFilter]);
+
+    const sorted = [...matched];
+    switch (sortBy) {
+      case 'views':
+        sorted.sort((a, b) => (b.viewCount ?? 0) - (a.viewCount ?? 0));
+        break;
+      case 'likes':
+        sorted.sort((a, b) => (b.likeCount ?? 0) - (a.likeCount ?? 0));
+        break;
+      case 'longest':
+        sorted.sort((a, b) => b.totalWords - a.totalWords);
+        break;
+      case 'title':
+        sorted.sort((a, b) => a.title.localeCompare(b.title));
+        break;
+      case 'newest':
+      default:
+        sorted.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+        break;
+    }
+    return sorted;
+  }, [stories, searchQuery, genreFilter, languageFilter, tierFilter, sortBy]);
 
   const hasFilters = Boolean(searchQuery.trim() || genreFilter || languageFilter || tierFilter);
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, genreFilter, languageFilter, tierFilter]);
+  }, [searchQuery, genreFilter, languageFilter, tierFilter, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filteredStories.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -130,6 +169,7 @@ export function LibraryView({
     setGenreFilter('');
     setLanguageFilter('');
     setTierFilter('');
+    setSortBy('newest');
     setPage(1);
   };
 
@@ -255,6 +295,56 @@ export function LibraryView({
         </div>
       </section>
 
+      {/* Continue Reading Shelf */}
+      {resumeItems.length > 0 && (
+        <section className="mt-10 border-t border-slate-200/80 pt-8 dark:border-slate-800">
+          <div className="mb-4 flex items-center gap-2">
+            <Clock className="h-4 w-4 text-teal-800 dark:text-teal-400" />
+            <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+              Continue Reading
+            </h2>
+          </div>
+          <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+            {resumeItems.map(({ entry, story }) => (
+              <button
+                key={story.id}
+                type="button"
+                onClick={() => onOpenStory(story.id, entry.chapterId)}
+                className="group flex items-center gap-3.5 rounded-xl border border-slate-200 bg-white p-3 text-left transition-all hover:border-teal-700/50 hover:shadow-sm dark:border-slate-800 dark:bg-[#12171E] dark:hover:border-teal-500/50"
+              >
+                <div className="relative h-14 w-12 shrink-0 overflow-hidden rounded-md bg-slate-200 dark:bg-slate-800">
+                  <CoverImage
+                    src={story.coverImage}
+                    alt={story.title}
+                    crop={story.coverCrop}
+                    title={story.title}
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate font-display text-sm font-semibold text-slate-900 group-hover:text-teal-800 dark:text-slate-100 dark:group-hover:text-teal-400">
+                    {story.title}
+                  </p>
+                  <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    Ch {entry.chapterOrder} · {entry.chapterTitle}
+                  </p>
+                  <div className="mt-2 flex items-center gap-2">
+                    <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-teal-700 dark:bg-teal-400"
+                        style={{ width: `${Math.max(4, entry.scrollPct)}%` }}
+                      />
+                    </div>
+                    <span className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
+                      {entry.scrollPct}%
+                    </span>
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Our Latest Stories + Search / Filter Controls */}
       <section className="mt-12 border-t border-slate-200/80 pt-10 dark:border-slate-800">
         <div className="mb-6 flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
@@ -327,6 +417,19 @@ export function LibraryView({
               <option value="premium">Premium</option>
             </select>
 
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortOption)}
+              aria-label="Sort stories"
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="newest">Sort: Newest</option>
+              <option value="views">Sort: Most viewed</option>
+              <option value="likes">Sort: Most liked</option>
+              <option value="longest">Sort: Longest</option>
+              <option value="title">Sort: Title A–Z</option>
+            </select>
+
             {hasFilters && (
               <button
                 type="button"
@@ -388,7 +491,7 @@ export function LibraryView({
         ) : (
           <>
             <div
-              key={`${safePage}-${searchQuery}-${genreFilter}-${languageFilter}-${tierFilter}`}
+              key={`${safePage}-${searchQuery}-${genreFilter}-${languageFilter}-${tierFilter}-${sortBy}`}
               className="grid gap-6 md:grid-cols-2 lg:grid-cols-3"
             >
               {pagedStories.map((story, idx) => (
@@ -491,7 +594,7 @@ export function LibraryView({
 
                     <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-800/80 dark:text-slate-400">
                       <span className="font-mono tabular-nums">
-                        {story.chapterCount} ch · {story.totalWords.toLocaleString()} words · {formatUpdatedDate(story.updatedAt)}
+                        {story.chapterCount} ch · {story.totalWords.toLocaleString()} w · ~{Math.max(1, Math.round(story.totalWords / 220))}m · {formatUpdatedDate(story.updatedAt)}
                       </span>
                       {canManageStory(story) && (
                         <button

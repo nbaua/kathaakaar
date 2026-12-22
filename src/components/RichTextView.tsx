@@ -5,6 +5,7 @@ interface RichTextViewProps {
   content: string;
   className?: string;
   bareTypography?: boolean;
+  dropCaps?: boolean;
 }
 
 function sanitizeSvgString(rawSvg: string): string | null {
@@ -156,6 +157,7 @@ export function RichTextView({
   content,
   className = '',
   bareTypography = false,
+  dropCaps = false,
 }: RichTextViewProps) {
   const blocks = React.useMemo(() => parseBlocks(content), [content]);
   const [lightbox, setLightbox] = useState<LightboxPlate | null>(null);
@@ -194,6 +196,7 @@ export function RichTextView({
     : `space-y-6 font-prose text-[1.0625rem] leading-[1.82] text-slate-800 dark:text-slate-200 ${className}`;
 
   let plateCounter = 0;
+  let dropCapUsed = false;
 
   return (
     <>
@@ -297,8 +300,20 @@ export function RichTextView({
             );
           }
 
+          const isDropCap = dropCaps && !dropCapUsed && block.text.length >= 40;
+          if (isDropCap) {
+            dropCapUsed = true;
+          }
+
           return (
-            <p key={`p-${index}`} className="whitespace-pre-line">
+            <p
+              key={`p-${index}`}
+              className={`whitespace-pre-line ${
+                isDropCap
+                  ? 'first-letter:float-left first-letter:mr-2.5 first-letter:mt-1 first-letter:font-display first-letter:text-[3.35em] first-letter:font-semibold first-letter:leading-[0.82] first-letter:text-teal-800 dark:first-letter:text-teal-400'
+                  : ''
+              }`}
+            >
               {renderInline(block.text, `p-${index}`)}
             </p>
           );

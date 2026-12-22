@@ -328,22 +328,33 @@ export const api = {
     storyId: string,
     payload: { title: string; arcStage?: string; summary?: string }
   ) =>
-    request<{ item: OutlineItem }>(`/api/stories/${encodeURIComponent(storyId)}/outline`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request<{ item: OutlineItem; outline?: OutlineItem[] }>(
+      `/api/stories/${encodeURIComponent(storyId)}/outline`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   updateOutlineItem: (
     itemId: string,
     payload: { title?: string; arcStage?: string; summary?: string }
   ) =>
-    request<{ item: OutlineItem }>(`/api/outline/${encodeURIComponent(itemId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+    request<{ item: OutlineItem; story?: StoryDetail | null; outline?: OutlineItem[] }>(
+      `/api/outline/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   deleteOutlineItem: (itemId: string) =>
-    request<{ deleted: boolean }>(`/api/outline/${encodeURIComponent(itemId)}`, {
+    request<{
+      deleted: boolean;
+      deletedChapterId?: string | null;
+      story?: StoryDetail | null;
+      outline?: OutlineItem[];
+    }>(`/api/outline/${encodeURIComponent(itemId)}`, {
       method: 'DELETE',
     }),
 
@@ -354,7 +365,7 @@ export const api = {
     model: string;
     prompt?: string;
   }) =>
-    request<{ outline: OutlineItem[] }>(
+    request<{ outline: OutlineItem[]; story?: StoryDetail | null }>(
       '/api/ai/generate-outline',
       {
         method: 'POST',
@@ -364,7 +375,7 @@ export const api = {
     ),
 
   populateOutlinePlaceholders: (storyId: string, chapterCount: number) =>
-    request<{ outline: OutlineItem[] }>(
+    request<{ outline: OutlineItem[]; story?: StoryDetail | null }>(
       `/api/stories/${encodeURIComponent(storyId)}/outline/placeholders`,
       {
         method: 'POST',
@@ -373,7 +384,7 @@ export const api = {
     ),
 
   reorderOutline: (storyId: string, orderedIds: string[]) =>
-    request<{ outline: OutlineItem[] }>(
+    request<{ outline: OutlineItem[]; story?: StoryDetail | null }>(
       `/api/stories/${encodeURIComponent(storyId)}/outline/reorder`,
       {
         method: 'POST',

@@ -25,6 +25,8 @@ import { TopControlBar } from './components/TopControlBar';
 import type { WorkspaceView } from './components/TopControlBar';
 import { loadReaderPrefs, saveReaderPrefs, useReadAloud } from './hooks/useReadAloud';
 import type { ReaderPreferences } from './hooks/useReadAloud';
+import { loadRecentReads, saveRecentRead } from './utils/recentReads';
+import type { RecentReadEntry } from './utils/recentReads';
 import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, isOpenRouterModelId } from './types';
 import type {
   AccessTier,
@@ -111,6 +113,8 @@ export default function App() {
   // Reader preferences, live scroll progress & SQLite restore state
   const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPrefs());
   const [readerScrollProgress, setReaderScrollProgress] = useState(0);
+  const [readerFocusMode, setReaderFocusMode] = useState(false);
+  const [recentReads, setRecentReads] = useState<RecentReadEntry[]>(() => loadRecentReads());
   const [restoreRequest, setRestoreRequest] = useState<{
     chapterId: string;
     scrollPct: number;
@@ -423,7 +427,7 @@ export default function App() {
     }
   };
 
-  const handleOpenStory = async (storyId: string) => {
+  const handleOpenStory = async (storyId: string, preferredChapterId?: string) => {
     setError(null);
     setRecentGen(null);
     try {
@@ -445,15 +449,35 @@ export default function App() {
         });
 
       const saved = progressRes?.progress ?? null;
+      const preferredExists =
+        preferredChapterId && story.chapters.some((c) => c.id === preferredChapterId);
       const savedChapterExists =
         saved?.chapterId && story.chapters.some((c) => c.id === saved.chapterId);
-      const targetChapterId = savedChapterExists
+      const targetChapterId = preferredExists
+        ? preferredChapterId!
+        : savedChapterExists
         ? saved!.chapterId!
         : story.chapters[0]?.id ?? null;
 
       setActiveChapterId(targetChapterId);
 
-      if (savedChapterExists && targetChapterId && saved!.scrollPct > 0) {
+      const targetChapter = targetChapterId
+        ? story.chapters.find((c) => c.id === targetChapterId) ?? null
+        : null;
+      if (targetChapter) {
+        const initialPct =
+          savedChapterExists && targetChapterId === saved!.chapterId ? saved!.scrollPct : 0;
+        saveRecentRead({
+          storyId: story.id,
+          chapterId: targetChapter.id,
+          chapterOrder: targetChapter.chapterOrder,
+          chapterTitle: targetChapter.title,
+          scrollPct: initialPct,
+        });
+        setRecentReads(loadRecentReads());
+      }
+
+      if (savedChapterExists && targetChapterId === saved!.chapterId && saved!.scrollPct > 0) {
         suppressProgressSaveRef.current = true;
         setRestoreRequest({
           chapterId: targetChapterId,
@@ -469,7 +493,7 @@ export default function App() {
       setError({
         message: err instanceof Error ? err.message : 'Failed to open story.',
         retryable: true,
-        retryFn: () => void handleOpenStory(storyId),
+        retryFn: () => void handleOpenStory(storyId, preferredChapterId),
       });
     }
   };
@@ -589,6 +613,17 @@ export default function App() {
       if (suppressProgressSaveRef.current) return;
       if (view === 'reader' && activeStory && activeChapterId) {
         persistReadingProgress(activeStory.id, activeChapterId, pct, false);
+        const chapter = activeStory.chapters.find((c) => c.id === activeChapterId);
+        if (chapter) {
+          saveRecentRead({
+            storyId: activeStory.id,
+            chapterId: chapter.id,
+            chapterOrder: chapter.chapterOrder,
+            chapterTitle: chapter.title,
+            scrollPct: pct,
+          });
+          setRecentReads(loadRecentReads());
+        }
       }
     },
     [view, activeStory, activeChapterId, persistReadingProgress]
@@ -601,6 +636,17 @@ export default function App() {
       setBrainstormPaths([]);
       if (activeStory) {
         persistReadingProgress(activeStory.id, chapterId, 0, true);
+        const chapter = activeStory.chapters.find((c) => c.id === chapterId);
+        if (chapter) {
+          saveRecentRead({
+            storyId: activeStory.id,
+            chapterId: chapter.id,
+            chapterOrder: chapter.chapterOrder,
+            chapterTitle: chapter.title,
+            scrollPct: 0,
+          });
+          setRecentReads(loadRecentReads());
+        }
       }
     },
     [activeStory, persistReadingProgress]
@@ -963,6 +1009,70 @@ export default function App() {
     language
   );
 
+  // Reader keyboard shortcuts: ArrowLeft / ArrowRight navigate chapters, F toggles Focus Mode, Escape exits Focus Mode
+  useEffect(() => {
+    if (view !== 'reader' || !activeStory) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (
+        storyModal ||
+        authModal ||
+        mergeSourceChapter ||
+        splitRequest ||
+        showOutline ||
+        showExport ||
+        showSvgModal ||
+        showOpenRouterModal ||
+        confirmState ||
+        accountModalTab
+      ) {
+        return;
+      }
+
+      if (e.key === 'ArrowLeft' && prevChapter) {
+        e.preventDefault();
+        handleReaderSelectChapter(prevChapter.id);
+      } else if (e.key === 'ArrowRight' && nextChapter) {
+        e.preventDefault();
+        handleReaderSelectChapter(nextChapter.id);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        setReaderFocusMode((prev) => !prev);
+      } else if (e.key === 'Escape' && readerFocusMode) {
+        setReaderFocusMode(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    view,
+    activeStory,
+    prevChapter,
+    nextChapter,
+    readerFocusMode,
+    handleReaderSelectChapter,
+    storyModal,
+    authModal,
+    mergeSourceChapter,
+    splitRequest,
+    showOutline,
+    showExport,
+    showSvgModal,
+    showOpenRouterModal,
+    confirmState,
+    accountModalTab,
+  ]);
+
   // Stop speech when leaving Reader mode
   useEffect(() => {
     if (view !== 'reader') {
@@ -1167,6 +1277,27 @@ export default function App() {
     showToast(`Drafted "${chapter.title}" from outline.`);
   };
 
+  const handleStorySynced = (refreshedStory: StoryDetail) => {
+    setActiveStory(refreshedStory);
+    setActiveChapterId((current) =>
+      current && refreshedStory.chapters.some((c) => c.id === current)
+        ? current
+        : refreshedStory.chapters[0]?.id ?? null
+    );
+    setStories((prev) =>
+      prev.map((s) =>
+        s.id === refreshedStory.id
+          ? {
+              ...s,
+              chapterCount: refreshedStory.chapterCount,
+              totalWords: refreshedStory.totalWords,
+              updatedAt: refreshedStory.updatedAt,
+            }
+          : s
+      )
+    );
+  };
+
   const mergeCandidates =
     activeStory && recentGen
       ? activeStory.chapters.filter((c) => c.id !== recentGen.chapterId)
@@ -1262,6 +1393,9 @@ export default function App() {
                     : '—'
                 }
                 scrollProgress={readerScrollProgress}
+                chapterWordCount={activeChapter?.isLocked ? 0 : activeChapter?.wordCount ?? 0}
+                focusMode={readerFocusMode}
+                onToggleFocusMode={() => setReaderFocusMode((prev) => !prev)}
               />
             ) : undefined
           }
@@ -1287,7 +1421,8 @@ export default function App() {
               canCreateStory={isStaff}
               canManageStory={canManageStory}
               isAuthenticated={Boolean(user)}
-              onOpenStory={(id) => void handleOpenStory(id)}
+              recentReads={recentReads}
+              onOpenStory={(id, chapterId) => void handleOpenStory(id, chapterId)}
               onCreateNew={() => setStoryModal('create')}
               onDeleteStory={(id, title) => void handleDeleteStory(id, title)}
             />
@@ -1298,6 +1433,7 @@ export default function App() {
               view === 'reader' ? 'lg:overflow-hidden' : ''
             }`}
           >
+            {!(view === 'reader' && readerFocusMode) && (
             <ChapterSidebar
               story={activeStory}
               stories={stories}
@@ -1319,6 +1455,7 @@ export default function App() {
               onMoveChapter={(id, dir) => void handleMoveChapter(id, dir)}
               onOpenMergeDialog={(ch) => setMergeSourceChapter(ch)}
             />
+            )}
 
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {/* Brainstormed 3 Next Paths Picker (Editor mode only) */}
@@ -1666,6 +1803,7 @@ export default function App() {
           aiModel={aiModel}
           promptText={promptText}
           onDraftCreated={handleOutlineDraftCreated}
+          onStorySynced={handleStorySynced}
           onJumpToChapter={(chapterId) => {
             setActiveChapterId(chapterId);
             setView('reader');

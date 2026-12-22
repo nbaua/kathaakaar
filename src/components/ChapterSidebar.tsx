@@ -1,9 +1,11 @@
+import { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   GitMerge,
   Lock,
   Plus,
+  Search,
   Trash2,
 } from 'lucide-react';
 import { AuthorTooltip } from './AuthorTooltip';
@@ -47,6 +49,27 @@ export function ChapterSidebar({
 }: ChapterSidebarProps) {
   const isReader = mode === 'reader';
   const estTotalMinutes = Math.max(1, Math.round(story.totalWords / 220));
+  const [chapterQuery, setChapterQuery] = useState('');
+
+  const activeIndex = useMemo(
+    () => story.chapters.findIndex((c) => c.id === activeChapterId),
+    [story.chapters, activeChapterId]
+  );
+  const overallProgressPct =
+    story.chapters.length > 0 && activeIndex >= 0
+      ? Math.round(((activeIndex + 1) / story.chapters.length) * 100)
+      : 0;
+
+  const visibleChapters = useMemo(() => {
+    const q = chapterQuery.trim().toLowerCase();
+    if (!q) return story.chapters;
+    return story.chapters.filter(
+      (ch) =>
+        ch.title.toLowerCase().includes(q) ||
+        String(ch.chapterOrder).includes(q) ||
+        kindLabel(ch.kind).toLowerCase().includes(q)
+    );
+  }, [story.chapters, chapterQuery]);
 
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-slate-200 bg-white lg:w-72 lg:border-b-0 lg:border-r dark:border-slate-800 dark:bg-[#0F141A]">
@@ -106,6 +129,23 @@ export function ChapterSidebar({
           </div>
         )}
 
+        {isReader && story.chapters.length > 0 && activeIndex >= 0 && (
+          <div className="mt-3">
+            <div className="mb-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+              <span>Reading progress</span>
+              <span className="font-mono tabular-nums">
+                {activeIndex + 1}/{story.chapters.length} · {overallProgressPct}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                className="h-full rounded-full bg-teal-700 transition-[width] duration-300 dark:bg-teal-400"
+                style={{ width: `${overallProgressPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
       </div>
 
       {/* Chapter Navigation List */}
@@ -125,6 +165,22 @@ export function ChapterSidebar({
         )}
       </div>
 
+      {story.chapters.length >= 5 && (
+        <div className="px-3 pb-2">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="search"
+              value={chapterQuery}
+              onChange={(e) => setChapterQuery(e.target.value)}
+              placeholder="Filter chapters…"
+              aria-label="Filter chapters"
+              className="w-full rounded-md border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-teal-700 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-100"
+            />
+          </div>
+        </div>
+      )}
+
       <nav className="studio-scroll max-h-64 flex-1 space-y-1 overflow-y-auto px-2.5 pb-4 lg:max-h-none" aria-label="Story chapters">
         {story.chapters.length === 0 ? (
           <p className="px-2 py-6 text-center text-xs leading-relaxed text-slate-500 dark:text-slate-400">
@@ -132,8 +188,13 @@ export function ChapterSidebar({
               ? 'No chapters in this story yet.'
               : 'No chapters yet. Use the prompt panel above to generate your opening chapter.'}
           </p>
+        ) : visibleChapters.length === 0 ? (
+          <p className="px-2 py-5 text-center text-xs text-slate-500 dark:text-slate-400">
+            No chapters match “{chapterQuery.trim()}”.
+          </p>
         ) : (
-          story.chapters.map((chapter, index) => {
+          visibleChapters.map((chapter) => {
+            const index = story.chapters.findIndex((c) => c.id === chapter.id);
             const isActive = chapter.id === activeChapterId;
             return (
               <div

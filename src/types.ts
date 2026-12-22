@@ -233,7 +233,7 @@ export interface OpenRouterConfigState {
 
 export interface GeminiConfigState {
   connected: boolean;
-  source: 'db' | 'none';
+  source: 'db' | 'env' | 'none';
   maskedKey: string | null;
 }
 

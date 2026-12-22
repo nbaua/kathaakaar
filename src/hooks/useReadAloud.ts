@@ -5,8 +5,9 @@ export interface ReaderPreferences {
   fontFamily: 'serif' | 'sans' | 'spaced';
   lineSpacing: 'normal' | 'relaxed' | 'airy';
   measure: 'narrow' | 'standard' | 'wide';
-  paperTone: 'theme' | 'sepia';
+  paperTone: 'theme' | 'sepia' | 'ink';
   focusRuler: boolean;
+  dropCaps: boolean;
 }
 
 export const DEFAULT_READER_PREFS: ReaderPreferences = {
@@ -16,6 +17,7 @@ export const DEFAULT_READER_PREFS: ReaderPreferences = {
   measure: 'standard',
   paperTone: 'theme',
   focusRuler: false,
+  dropCaps: true,
 };
 
 export const FONT_SCALE_STEPS = [90, 100, 115, 130, 150, 175] as const;
@@ -50,8 +52,12 @@ export function loadReaderPrefs(): ReaderPreferences {
         parsed.measure === 'wide'
           ? parsed.measure
           : DEFAULT_READER_PREFS.measure,
-      paperTone: parsed.paperTone === 'sepia' ? 'sepia' : 'theme',
+      paperTone:
+        parsed.paperTone === 'sepia' || parsed.paperTone === 'ink'
+          ? parsed.paperTone
+          : 'theme',
       focusRuler: Boolean(parsed.focusRuler),
+      dropCaps: typeof parsed.dropCaps === 'boolean' ? parsed.dropCaps : DEFAULT_READER_PREFS.dropCaps,
     };
   } catch {
     return DEFAULT_READER_PREFS;

@@ -5,6 +5,8 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Maximize2,
+  Minimize2,
   Pause,
   RotateCcw,
   Square,
@@ -35,6 +37,9 @@ interface ReaderDockProps {
   onLastChapter: () => void;
   chapterLabel: string;
   scrollProgress: number;
+  chapterWordCount?: number;
+  focusMode?: boolean;
+  onToggleFocusMode?: () => void;
 }
 
 export function ReaderDock({
@@ -54,6 +59,9 @@ export function ReaderDock({
   onLastChapter,
   chapterLabel,
   scrollProgress,
+  chapterWordCount = 0,
+  focusMode = false,
+  onToggleFocusMode,
 }: ReaderDockProps) {
   const [helpersOpen, setHelpersOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
@@ -93,6 +101,13 @@ export function ReaderDock({
   };
 
   const clampedProgress = Math.max(0, Math.min(100, Math.round(scrollProgress)));
+  const totalMinutes = chapterWordCount > 0 ? Math.max(1, Math.round(chapterWordCount / 220)) : 0;
+  const remainingMinutes =
+    totalMinutes > 0
+      ? clampedProgress >= 96
+        ? 0
+        : Math.max(1, Math.round(totalMinutes * (1 - clampedProgress / 100)))
+      : 0;
 
   return (
     <div className="relative border-t border-slate-200 bg-slate-50/80 dark:border-slate-800 dark:bg-[#0B0F14]/90">
@@ -243,6 +258,41 @@ export function ReaderDock({
 
         <span className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true" />
 
+        {/* Reading Time Remaining */}
+        {totalMinutes > 0 && (
+          <>
+            <span
+              className="hidden px-1 font-mono text-[11px] tabular-nums text-slate-500 md:inline dark:text-slate-400"
+              title={`${clampedProgress}% of chapter read`}
+            >
+              {remainingMinutes === 0 ? 'Done' : `~${remainingMinutes}m left`}
+            </span>
+            <span className="mx-1 hidden h-4 w-px bg-slate-200 md:inline-block dark:bg-slate-800" aria-hidden="true" />
+          </>
+        )}
+
+        {/* Focus / Zen Reading Toggle */}
+        {onToggleFocusMode && (
+          <>
+            <button
+              type="button"
+              onClick={onToggleFocusMode}
+              title={focusMode ? 'Show chapter sidebar (F)' : 'Distraction-free focus mode (F)'}
+              aria-label={focusMode ? 'Exit focus mode' : 'Enter focus mode'}
+              aria-pressed={focusMode}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                focusMode
+                  ? 'bg-teal-800 text-white hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500'
+                  : 'text-slate-700 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              {focusMode ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{focusMode ? 'Exit focus' : 'Focus'}</span>
+            </button>
+            <span className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true" />
+          </>
+        )}
+
         {/* Reading Helpers & Accessibility Popover */}
         <div className="relative" ref={popoverRef}>
           <button
@@ -364,10 +414,11 @@ export function ReaderDock({
                   <span className="mb-1.5 block text-[11px] font-medium text-slate-500 dark:text-slate-400">
                     Page surface
                   </span>
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="grid grid-cols-3 gap-1.5">
                     {([
-                      { id: 'theme', label: 'Match theme' },
-                      { id: 'sepia', label: 'Warm sepia' },
+                      { id: 'theme', label: 'Theme' },
+                      { id: 'sepia', label: 'Sepia' },
+                      { id: 'ink', label: 'Night ink' },
                     ] as const).map((opt) => (
                       <button
                         key={opt.id}
@@ -384,6 +435,24 @@ export function ReaderDock({
                     ))}
                   </div>
                 </div>
+
+                {/* Literary Drop Caps */}
+                <label className="flex cursor-pointer items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">
+                  <span>
+                    <span className="block font-medium text-slate-800 dark:text-slate-100">
+                      Drop caps
+                    </span>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                      Book-style opening letter
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={prefs.dropCaps}
+                    onChange={(e) => onChangePrefs({ ...prefs, dropCaps: e.target.checked })}
+                    className="h-4 w-4 accent-teal-700"
+                  />
+                </label>
 
                 {/* Reading Focus Ruler */}
                 <label className="flex cursor-pointer items-center justify-between border-t border-slate-100 pt-3 dark:border-slate-800">

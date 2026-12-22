@@ -9,6 +9,7 @@ import {
   addOutlineItem,
   appendToChapterWithRevision,
   authenticateStaff,
+  commitOutlineDraft,
   createChapter,
   createEmailLoginCode,
   createSession,
@@ -28,7 +29,6 @@ import {
   getReadingProgress,
   getSessionUser,
   getStoryDetail,
-  linkOutlineItemToChapter,
   listChapterRevisions,
   listOutline,
   listPrompts,
@@ -601,14 +601,20 @@ function buildOpenRouterConfigState(): OpenRouterConfigState {
 
 function buildGeminiConfigState(): {
   connected: boolean;
-  source: 'db' | 'none';
+  source: 'db' | 'env' | 'none';
   maskedKey: string | null;
 } {
   const dbKey = getGeminiSettingsRow()?.api_key?.trim() ?? '';
-  const source = dbKey ? 'db' as const : 'none' as const;
+  if (dbKey) {
+    return { connected: true, source: 'db', maskedKey: null };
+  }
+  const envKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+  if (envKey && envKey !== 'MY_GEMINI_API_KEY') {
+    return { connected: true, source: 'env', maskedKey: null };
+  }
   return {
-    connected: Boolean(dbKey),
-    source,
+    connected: false,
+    source: 'none',
     maskedKey: null,
   };
 }
@@ -1599,16 +1605,14 @@ async function startServer(): Promise<void> {
       if (!createdChapter) {
         throw new Error('Failed to save continued chapter.');
       }
-      const outlineItem =
-        listOutline(story.id).find(
-          (item) => item.chapterOrder === createdChapter.chapterOrder && !item.draftedChapterId
-        ) ?? addOutlineItem(story.id, {
-          title: createdChapter.title,
+      const linkedOutlineItem = listOutline(story.id).find(
+        (item) => item.draftedChapterId === createdChapter.id
+      );
+      if (linkedOutlineItem && parsed.direction.trim()) {
+        updateOutlineItem(linkedOutlineItem.id, {
           arcStage: 'Continuing',
           summary: parsed.direction.trim(),
         });
-      if (outlineItem) {
-        linkOutlineItemToChapter(outlineItem.id, createdChapter.id);
       }
       const refreshed = getStoryDetail(story.id);
       res.status(201).json({
@@ -1668,7 +1672,7 @@ async function startServer(): Promise<void> {
       if (!story) return;
       const parsed = outlineItemCreateSchema.parse(req.body);
       const item = addOutlineItem(req.params.id, parsed);
-      res.status(201).json({ item });
+      res.status(201).json({ item, outline: listOutline(req.params.id) });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1685,7 +1689,9 @@ async function startServer(): Promise<void> {
       if (!story) return;
       const parsed = outlineItemUpdateSchema.parse(req.body);
       const item = updateOutlineItem(req.params.itemId, parsed);
-      res.json({ item });
+      const refreshedStory = getStoryDetail(existing.storyId);
+      const outline = listOutline(existing.storyId);
+      res.json({ item, story: refreshedStory, outline });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1700,8 +1706,15 @@ async function startServer(): Promise<void> {
       }
       const story = ensureCanManageStory(req, res, existing.storyId);
       if (!story) return;
-      deleteOutlineItem(req.params.itemId);
-      res.json({ deleted: true });
+      const result = deleteOutlineItem(req.params.itemId);
+      const refreshedStory = getStoryDetail(existing.storyId);
+      const outline = listOutline(existing.storyId);
+      res.json({
+        deleted: result.deleted,
+        deletedChapterId: result.deletedChapterId,
+        story: refreshedStory,
+        outline,
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1732,7 +1745,8 @@ async function startServer(): Promise<void> {
         prompt: parsed.prompt,
       });
       const outline = replaceOutline(story.id, items);
-      res.json({ outline });
+      const refreshedStory = getStoryDetail(story.id);
+      res.json({ outline, story: refreshedStory });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1752,7 +1766,8 @@ async function startServer(): Promise<void> {
           summary: '',
         }))
       );
-      res.json({ outline });
+      const refreshedStory = getStoryDetail(story.id);
+      res.json({ outline, story: refreshedStory });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1764,7 +1779,8 @@ async function startServer(): Promise<void> {
       if (!story) return;
       const parsed = reorderOutlineSchema.parse(req.body);
       const outline = reorderOutline(story.id, parsed.orderedIds);
-      res.json({ outline });
+      const refreshedStory = getStoryDetail(story.id);
+      res.json({ outline, story: refreshedStory });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1781,6 +1797,16 @@ async function startServer(): Promise<void> {
       const story = ensureCanManageStory(req, res, item.storyId);
       if (!story) return;
 
+      // Guard against re-drafting an already committed outline item
+      if (item.draftedChapterId && getChapterById(item.draftedChapterId)) {
+        res.status(409).json({
+          error: 'This outline chapter has already been drafted.',
+          code: 'ALREADY_DRAFTED',
+          retryable: false,
+        });
+        return;
+      }
+
       const prompt = `Write Chapter ${item.chapterOrder} titled "${item.title}" (Arc stage: ${item.arcStage}).\n\nPlanned chapter summary:\n${item.summary}`;
       const generated = await generateStoryContent({
         story,
@@ -1792,14 +1818,52 @@ async function startServer(): Promise<void> {
         openRouterApiKey: getEffectiveOpenRouterAuth().apiKey || undefined,
       });
 
-      const chapter = createChapter(story.id, item.title || generated.suggestedTitle, generated.content, 'chapter');
-      if (!chapter) {
-        throw new Error('Failed to save drafted outline chapter.');
+      if (!generated.content || !generated.content.trim()) {
+        res.status(502).json({
+          error: 'The AI returned an empty chapter draft. Nothing was saved to your story or outline.',
+          code: 'EMPTY_DRAFT',
+          retryable: true,
+        });
+        return;
       }
-      linkOutlineItemToChapter(item.id, chapter.id);
+
+      // Single atomic SQLite transaction: inserts chapter, links outline item,
+      // and aligns chapter order. If anything fails, neither table is modified.
+      let committed: { chapter: NonNullable<ReturnType<typeof getChapterById>>; outline: ReturnType<typeof listOutline> };
+      try {
+        committed = commitOutlineDraft(
+          item.id,
+          item.title || generated.suggestedTitle,
+          generated.content,
+          'chapter'
+        );
+      } catch (commitErr) {
+        const msg = commitErr instanceof Error ? commitErr.message : '';
+        if (msg === 'OUTLINE_ITEM_MISSING') {
+          res.status(409).json({
+            error: 'This outline item was removed while drafting. Nothing was added to your chapters.',
+            code: 'OUTLINE_CONFLICT',
+            retryable: false,
+          });
+          return;
+        }
+        if (msg === 'OUTLINE_ITEM_ALREADY_DRAFTED') {
+          res.status(409).json({
+            error: 'This outline item was already drafted by another action.',
+            code: 'ALREADY_DRAFTED',
+            retryable: false,
+          });
+          return;
+        }
+        throw commitErr;
+      }
+
       const refreshedStory = getStoryDetail(story.id);
-      const outline = listOutline(story.id);
-      res.status(201).json({ chapter, story: refreshedStory, outline });
+      res.status(201).json({
+        chapter: committed.chapter,
+        story: refreshedStory,
+        outline: committed.outline,
+      });
     } catch (err) {
       console.error(`Outline draft failed for item ${req.params.itemId}:`, err);
       handleRouteError(res, err);
