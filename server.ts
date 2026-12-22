@@ -16,7 +16,6 @@ import {
   createStory,
   deleteChapter,
   deleteOutlineItem,
-  deletePrompt,
   deleteSession,
   deleteStory,
   disconnectOpenRouter,
@@ -26,9 +25,10 @@ import {
   getOpenRouterSettingsRow,
   getGeminiSettingsRow,
   getOutlineItem,
-  getReadingProgress,
   getSessionUser,
   getStoryDetail,
+  getUserReadingProgress,
+  getUserReadingState,
   listChapterRevisions,
   listOutline,
   listPrompts,
@@ -43,18 +43,21 @@ import {
   restoreChapterRevision,
   saveOpenRouterConnection,
   splitChapterAtLine,
+  syncOutlineWithChapters,
   saveGeminiApiKey,
   saveGenerationRating,
   savePrompt,
   toggleChapterReaction,
   toggleStoryReaction,
   touchPrompt,
+  setUserChapterRead,
+  setUserStoryRead,
   updateChapter,
   updateOpenRouterSelectedModels,
   updateOutlineItem,
   updateStory,
   updateUserProfile,
-  upsertReadingProgress,
+  upsertUserReadingPosition,
   verifyEmailLoginCode,
 } from './server/db.ts';
 import {
@@ -83,9 +86,7 @@ import type {
 } from './src/types.ts';
 
 const SESSION_COOKIE = 'kk_session';
-const READER_SID_COOKIE = 'kk_reader_sid';
 const SESSION_COOKIE_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
-const READER_SID_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 function parseCookies(header?: string): Record<string, string> {
   const result: Record<string, string> = {};
@@ -118,19 +119,6 @@ function getCookieOptions(req: express.Request, maxAge: number): express.CookieO
 
 function getAuthUserFromReq(req: express.Request): AuthUser | null {
   return (req as express.Request & { user?: AuthUser | null }).user ?? null;
-}
-
-function getOrCreateReaderSessionKey(req: express.Request, res: express.Response): string {
-  const user = getAuthUserFromReq(req);
-  if (user) return `user:${user.id}`;
-  const cookies = parseCookies(req.headers.cookie);
-  const existing = cookies[READER_SID_COOKIE];
-  if (existing && /^[a-zA-Z0-9_-]{12,64}$/.test(existing)) {
-    return `anon:${existing}`;
-  }
-  const sid = crypto.randomBytes(16).toString('hex');
-  res.cookie(READER_SID_COOKIE, sid, getCookieOptions(req, READER_SID_MAX_AGE_MS));
-  return `anon:${sid}`;
 }
 
 function getClientIpHash(req: express.Request): string {
@@ -702,7 +690,6 @@ async function startServer(): Promise<void> {
     }
   };
 
-  app.post('/api/auth/admin-login', handleStaffLogin);
   app.post('/api/auth/writer-login', handleStaffLogin);
 
   app.post('/api/auth/request-code', (req, res) => {
@@ -747,11 +734,15 @@ async function startServer(): Promise<void> {
     res.json({ ok: true });
   });
 
-  // SQLite-backed reading session position tracking (works for both signed-in & anonymous readers)
+  // SQLite-backed per-user reading progress (strictly for signed-in users)
   app.get('/api/reading-progress/:storyId', (req, res) => {
     try {
-      const sessionKey = getOrCreateReaderSessionKey(req, res);
-      const progress = getReadingProgress(sessionKey, req.params.storyId);
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.json({ progress: null });
+        return;
+      }
+      const progress = getUserReadingProgress(user.id, req.params.storyId);
       res.json({ progress });
     } catch (err) {
       handleRouteError(res, err);
@@ -760,21 +751,94 @@ async function startServer(): Promise<void> {
 
   app.post('/api/reading-progress/:storyId', (req, res) => {
     try {
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({
+          error: 'Sign in to save reading progress.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
       const parsed = readingProgressSchema.parse(req.body);
       const story = getStoryDetail(req.params.storyId);
       if (!story) {
         res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
         return;
       }
-      const sessionKey = getOrCreateReaderSessionKey(req, res);
       const chapterId = parsed.chapterId ?? null;
-      const progress = upsertReadingProgress(
-        sessionKey,
+      const progress = upsertUserReadingPosition(
+        user.id,
         req.params.storyId,
         chapterId,
         parsed.scrollPct
       );
       res.json({ progress });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/account/reading-state', (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({
+          error: 'Please sign in to view reading progress.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
+      res.json(getUserReadingState(user.id));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  const storyReadBodySchema = z.object({ isRead: z.boolean() });
+  app.post('/api/account/reading-state/story/:storyId', (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({
+          error: 'Please sign in to update reading progress.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
+      const story = getStoryDetail(req.params.storyId);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const parsed = storyReadBodySchema.parse(req.body);
+      res.json(setUserStoryRead(user.id, req.params.storyId, parsed.isRead));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  const chapterReadBodySchema = z.object({ storyId: z.string().min(1), isRead: z.boolean() });
+  app.post('/api/account/reading-state/chapter/:chapterId', (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req);
+      if (!user) {
+        res.status(401).json({
+          error: 'Please sign in to update reading progress.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
+      const parsed = chapterReadBodySchema.parse(req.body);
+      const chapter = getChapterById(req.params.chapterId);
+      if (!chapter || chapter.storyId !== parsed.storyId) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json(setUserChapterRead(user.id, parsed.storyId, req.params.chapterId, parsed.isRead));
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1434,19 +1498,6 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.delete('/api/prompts/:id', requireWriterOrAdmin, (req, res) => {
-    try {
-      const ok = deletePrompt(req.params.id);
-      if (!ok) {
-        res.status(404).json({ error: 'Prompt not found.', code: 'NOT_FOUND', retryable: false });
-        return;
-      }
-      res.json({ deleted: true });
-    } catch (err) {
-      handleRouteError(res, err);
-    }
-  });
-
   // AI Endpoints (Story owner or Admin)
   app.post('/api/ai/generate-story', requireWriterOrAdmin, async (req, res) => {
     try {
@@ -1660,7 +1711,9 @@ async function startServer(): Promise<void> {
     try {
       const story = ensureCanManageStory(req, res, req.params.id);
       if (!story) return;
-      res.json({ outline: listOutline(req.params.id) });
+      const outline = listOutline(req.params.id);
+      const refreshedStory = getStoryDetail(req.params.id);
+      res.json({ outline, story: refreshedStory });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1689,8 +1742,8 @@ async function startServer(): Promise<void> {
       if (!story) return;
       const parsed = outlineItemUpdateSchema.parse(req.body);
       const item = updateOutlineItem(req.params.itemId, parsed);
-      const refreshedStory = getStoryDetail(existing.storyId);
       const outline = listOutline(existing.storyId);
+      const refreshedStory = getStoryDetail(existing.storyId);
       res.json({ item, story: refreshedStory, outline });
     } catch (err) {
       handleRouteError(res, err);
@@ -1707,8 +1760,8 @@ async function startServer(): Promise<void> {
       const story = ensureCanManageStory(req, res, existing.storyId);
       if (!story) return;
       const result = deleteOutlineItem(req.params.itemId);
-      const refreshedStory = getStoryDetail(existing.storyId);
       const outline = listOutline(existing.storyId);
+      const refreshedStory = getStoryDetail(existing.storyId);
       res.json({
         deleted: result.deleted,
         deletedChapterId: result.deletedChapterId,
@@ -1797,8 +1850,16 @@ async function startServer(): Promise<void> {
       const story = ensureCanManageStory(req, res, item.storyId);
       if (!story) return;
 
+      // Reconcile unlinked legacy outline rows before checking drafted status
+      syncOutlineWithChapters(item.storyId, { orderSource: 'chapters' });
+      const syncedItem = getOutlineItem(item.id);
+      if (!syncedItem) {
+        res.status(404).json({ error: 'Outline item not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+
       // Guard against re-drafting an already committed outline item
-      if (item.draftedChapterId && getChapterById(item.draftedChapterId)) {
+      if (syncedItem.draftedChapterId && getChapterById(syncedItem.draftedChapterId)) {
         res.status(409).json({
           error: 'This outline chapter has already been drafted.',
           code: 'ALREADY_DRAFTED',
@@ -1807,10 +1868,11 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const prompt = `Write Chapter ${item.chapterOrder} titled "${item.title}" (Arc stage: ${item.arcStage}).\n\nPlanned chapter summary:\n${item.summary}`;
+      const refreshedStoryForDraft = getStoryDetail(syncedItem.storyId) ?? story;
+      const prompt = `Write Chapter ${syncedItem.chapterOrder} titled "${syncedItem.title}" (Arc stage: ${syncedItem.arcStage}).\n\nPlanned chapter summary:\n${syncedItem.summary}`;
       const generated = await generateStoryContent({
-        story,
-        recentChapters: story.chapters,
+        story: refreshedStoryForDraft,
+        recentChapters: refreshedStoryForDraft.chapters,
         prompt,
         action: 'chapter',
         language: parsed.language,
@@ -1832,8 +1894,8 @@ async function startServer(): Promise<void> {
       let committed: { chapter: NonNullable<ReturnType<typeof getChapterById>>; outline: ReturnType<typeof listOutline> };
       try {
         committed = commitOutlineDraft(
-          item.id,
-          item.title || generated.suggestedTitle,
+          syncedItem.id,
+          syncedItem.title || generated.suggestedTitle,
           generated.content,
           'chapter'
         );

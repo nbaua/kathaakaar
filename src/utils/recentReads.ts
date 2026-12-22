@@ -7,42 +7,46 @@ export interface RecentReadEntry {
   updatedAt: number;
 }
 
-const STORAGE_KEY = 'kathaakaar-recent-reads';
-const MAX_ENTRIES = 6;
-
-export function loadRecentReads(): RecentReadEntry[] {
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (item): item is RecentReadEntry =>
-          item &&
-          typeof item.storyId === 'string' &&
-          typeof item.chapterId === 'string' &&
-          typeof item.chapterOrder === 'number' &&
-          typeof item.chapterTitle === 'string' &&
-          typeof item.scrollPct === 'number' &&
-          typeof item.updatedAt === 'number'
-      )
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, MAX_ENTRIES);
-  } catch {
-    return [];
-  }
+export interface StoryReadState {
+  readChapterIds: string[];
+  manuallyRead: boolean;
+  updatedAt: number;
 }
 
-export function saveRecentRead(entry: Omit<RecentReadEntry, 'updatedAt'>): void {
-  try {
-    const existing = loadRecentReads().filter((item) => item.storyId !== entry.storyId);
-    const next: RecentReadEntry[] = [
-      { ...entry, scrollPct: Math.max(0, Math.min(100, Math.round(entry.scrollPct))), updatedAt: Date.now() },
-      ...existing,
-    ].slice(0, MAX_ENTRIES);
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
+export type ReadStateMap = Record<string, StoryReadState>;
+
+export function isChapterMarkedRead(
+  storyId: string,
+  chapterId: string,
+  readState: ReadStateMap
+): boolean {
+  const entry = readState[storyId];
+  if (!entry) return false;
+  return entry.manuallyRead || entry.readChapterIds.includes(chapterId);
+}
+
+export function getStoryReadProgress(
+  story: { id: string; chapterCount: number },
+  readState: ReadStateMap,
+  chapterIds?: string[]
+): { readCount: number; totalCount: number; isRead: boolean; pct: number } {
+  const totalCount = chapterIds ? chapterIds.length : story.chapterCount;
+  const entry = readState[story.id];
+  if (!entry || totalCount <= 0) {
+    return {
+      readCount: 0,
+      totalCount,
+      isRead: Boolean(entry?.manuallyRead),
+      pct: entry?.manuallyRead ? 100 : 0,
+    };
   }
+  if (entry.manuallyRead) {
+    return { readCount: totalCount, totalCount, isRead: true, pct: 100 };
+  }
+  const readCount = chapterIds
+    ? chapterIds.filter((id) => entry.readChapterIds.includes(id)).length
+    : Math.min(totalCount, entry.readChapterIds.length);
+  const isRead = readCount >= totalCount;
+  const pct = Math.round((readCount / totalCount) * 100);
+  return { readCount, totalCount, isRead, pct };
 }

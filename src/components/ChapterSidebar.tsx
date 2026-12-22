@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   GitMerge,
   Lock,
   Plus,
@@ -17,6 +18,10 @@ interface ChapterSidebarProps {
   stories: Story[];
   mode?: 'reader' | 'editor';
   activeChapterId: string | null;
+  readChapterIds?: string[];
+  isStoryManuallyRead?: boolean;
+  showReadProgress?: boolean;
+  onToggleChapterRead?: (chapterId: string, nextIsRead: boolean) => void;
   onSelectChapter: (chapterId: string) => void;
   onOpenStory: (storyId: string) => void;
   onReactToStory?: (reaction: ReactionType) => void;
@@ -38,6 +43,10 @@ export function ChapterSidebar({
   stories,
   mode = 'editor',
   activeChapterId,
+  readChapterIds = [],
+  isStoryManuallyRead = false,
+  showReadProgress = true,
+  onToggleChapterRead,
   onSelectChapter,
   onOpenStory,
   onReactToStory,
@@ -51,14 +60,16 @@ export function ChapterSidebar({
   const estTotalMinutes = Math.max(1, Math.round(story.totalWords / 220));
   const [chapterQuery, setChapterQuery] = useState('');
 
-  const activeIndex = useMemo(
-    () => story.chapters.findIndex((c) => c.id === activeChapterId),
-    [story.chapters, activeChapterId]
+  const readSet = useMemo(() => new Set(readChapterIds), [readChapterIds]);
+  const readCount = useMemo(
+    () =>
+      isStoryManuallyRead
+        ? story.chapters.length
+        : story.chapters.filter((ch) => readSet.has(ch.id)).length,
+    [story.chapters, readSet, isStoryManuallyRead]
   );
   const overallProgressPct =
-    story.chapters.length > 0 && activeIndex >= 0
-      ? Math.round(((activeIndex + 1) / story.chapters.length) * 100)
-      : 0;
+    story.chapters.length > 0 ? Math.round((readCount / story.chapters.length) * 100) : 0;
 
   const visibleChapters = useMemo(() => {
     const q = chapterQuery.trim().toLowerCase();
@@ -129,17 +140,21 @@ export function ChapterSidebar({
           </div>
         )}
 
-        {isReader && story.chapters.length > 0 && activeIndex >= 0 && (
+        {isReader && showReadProgress && story.chapters.length > 0 && (
           <div className="mt-3">
             <div className="mb-1 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
               <span>Reading progress</span>
               <span className="font-mono tabular-nums">
-                {activeIndex + 1}/{story.chapters.length} · {overallProgressPct}%
+                {readCount}/{story.chapters.length} read · {overallProgressPct}%
               </span>
             </div>
             <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
               <div
-                className="h-full rounded-full bg-teal-700 transition-[width] duration-300 dark:bg-teal-400"
+                className={`h-full rounded-full transition-[width] duration-300 ${
+                  readCount === story.chapters.length && story.chapters.length > 0
+                    ? 'bg-amber-400'
+                    : 'bg-teal-700 dark:bg-teal-400'
+                }`}
                 style={{ width: `${overallProgressPct}%` }}
               />
             </div>
@@ -196,6 +211,7 @@ export function ChapterSidebar({
           visibleChapters.map((chapter) => {
             const index = story.chapters.findIndex((c) => c.id === chapter.id);
             const isActive = chapter.id === activeChapterId;
+            const isChapterRead = isStoryManuallyRead || readSet.has(chapter.id);
             return (
               <div
                 key={chapter.id}
@@ -205,41 +221,63 @@ export function ChapterSidebar({
                     : 'text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/60'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => onSelectChapter(chapter.id)}
-                  className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left"
-                >
-                  <span
-                    className={`mt-0.5 font-mono text-[11px] tabular-nums ${
-                      isActive ? 'text-teal-800 dark:text-teal-400' : 'text-slate-400 dark:text-slate-500'
-                    }`}
+                <div className="flex items-start">
+                  <button
+                    type="button"
+                    onClick={() => onSelectChapter(chapter.id)}
+                    className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2.5 text-left"
                   >
-                    {String(chapter.chapterOrder).padStart(2, '0')}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <p className="truncate text-sm font-medium leading-snug">{chapter.title}</p>
-                      {chapter.isLocked && (
-                        <Lock
-                          className="h-3 w-3 shrink-0 text-slate-400 dark:text-slate-500"
-                          aria-label="Sign in required"
-                        />
-                      )}
+                    <span
+                      className={`mt-0.5 font-mono text-[11px] tabular-nums ${
+                        isActive ? 'text-teal-800 dark:text-teal-400' : 'text-slate-400 dark:text-slate-500'
+                      }`}
+                    >
+                      {String(chapter.chapterOrder).padStart(2, '0')}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <p className="truncate text-sm font-medium leading-snug">{chapter.title}</p>
+                        {chapter.isLocked && (
+                          <Lock
+                            className="h-3 w-3 shrink-0 text-slate-400 dark:text-slate-500"
+                            aria-label="Sign in required"
+                          />
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        {chapter.isLocked ? (
+                          'Sign in to read'
+                        ) : (
+                          <>
+                            {kindLabel(chapter.kind)}
+                            <span className="mx-1.5" aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{chapter.wordCount} w</span>
+                          </>
+                        )}
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      {chapter.isLocked ? (
-                        'Sign in to read'
-                      ) : (
-                        <>
-                          {kindLabel(chapter.kind)}
-                          <span className="mx-1.5" aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{chapter.wordCount} w</span>
-                        </>
-                      )}
-                    </p>
-                  </div>
-                </button>
+                  </button>
+
+                  {isReader && !chapter.isLocked && onToggleChapterRead && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleChapterRead(chapter.id, !isChapterRead)}
+                      aria-label={
+                        isChapterRead
+                          ? `Mark ${chapter.title} as unread`
+                          : `Mark ${chapter.title} as read`
+                      }
+                      title={isChapterRead ? 'Read — click to mark unread' : 'Mark chapter as read'}
+                      className={`mt-2.5 mr-2.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full transition-all focus-visible:opacity-100 ${
+                        isChapterRead
+                          ? 'bg-amber-400 text-slate-950 shadow-xs hover:bg-amber-300'
+                          : 'border border-slate-300/90 text-transparent opacity-0 group-hover:opacity-100 hover:border-amber-400 hover:text-amber-500 dark:border-slate-600'
+                      }`}
+                    >
+                      <Check className={`h-3 w-3 ${isChapterRead ? 'stroke-[3]' : 'stroke-[2.5]'}`} />
+                    </button>
+                  )}
+                </div>
 
                 {!isReader && (
                   <div

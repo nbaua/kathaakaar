@@ -42,6 +42,12 @@ interface DraftFailureHistoryEntry {
   occurredAt: string;
 }
 
+const normalizeTitleForMatch = (title: string): string =>
+  title.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+
+const buildChaptersSignature = (chapters: Chapter[]): string =>
+  chapters.map((c) => `${c.id}:${c.chapterOrder}:${c.title}:${c.kind}:${c.wordCount}`).join('|');
+
 const getDraftNavigationPreference = (storyId: string): DraftNavigationChoice | null => {
   try {
     const value = window.localStorage.getItem(`kathakaar:outline-draft-navigation:${storyId}`);
@@ -87,10 +93,28 @@ export function OutlineDrawer({
   const [completedDraftId, setCompletedDraftId] = useState<string | null>(null);
   const [draftFailureHistory, setDraftFailureHistory] = useState<DraftFailureHistoryEntry[]>([]);
 
-  const chaptersSignature = story.chapters
-    .map((c) => `${c.id}:${c.chapterOrder}:${c.title}`)
-    .join('|');
-  const draftedCount = items.filter((item) => Boolean(item.draftedChapterId)).length;
+  const chaptersSignature = buildChaptersSignature(story.chapters);
+  const claimedChapterIds = new Set(
+    items
+      .map((it) => it.draftedChapterId)
+      .filter((id): id is string => Boolean(id) && story.chapters.some((c) => c.id === id))
+  );
+  const resolveLinkedChapter = (item: OutlineItem): Chapter | null => {
+    if (item.draftedChapterId) {
+      const byId = story.chapters.find((c) => c.id === item.draftedChapterId);
+      if (byId) return byId;
+    }
+    const norm = normalizeTitleForMatch(item.title);
+    if (!norm) return null;
+    const matches = story.chapters.filter((c) => {
+      if (claimedChapterIds.has(c.id)) return false;
+      const hasContent = c.wordCount > 0 || (c.content && c.content.trim().length > 0);
+      return hasContent && normalizeTitleForMatch(c.title) === norm;
+    });
+    if (matches.length === 1) return matches[0];
+    return matches.find((c) => c.chapterOrder === item.chapterOrder) ?? matches[0] ?? null;
+  };
+  const draftedCount = items.filter((item) => Boolean(resolveLinkedChapter(item))).length;
   const plannedCount = items.length - draftedCount;
 
   useEffect(() => {
@@ -181,13 +205,17 @@ export function OutlineDrawer({
   const syncNow = async (includeStory = true) => {
     setSyncing(true);
     try {
-      const [outlineRes, storyRes] = await Promise.all([
-        api.listOutline(story.id),
-        includeStory ? api.getStory(story.id) : Promise.resolve(null),
-      ]);
+      const outlineRes = await api.listOutline(story.id);
       setItems(outlineRes.outline);
-      if (storyRes?.story && onStorySynced) {
-        onStorySynced(storyRes.story);
+      if (includeStory && onStorySynced) {
+        if (outlineRes.story) {
+          onStorySynced(outlineRes.story);
+        } else {
+          const storyRes = await api.getStory(story.id);
+          if (storyRes?.story) {
+            onStorySynced(storyRes.story);
+          }
+        }
       }
     } catch {
       // Keep current state if background sync fails
@@ -202,7 +230,15 @@ export function OutlineDrawer({
     api
       .listOutline(story.id)
       .then((res) => {
-        if (active) setItems(res.outline);
+        if (!active) return;
+        setItems(res.outline);
+        if (
+          res.story &&
+          onStorySynced &&
+          buildChaptersSignature(res.story.chapters) !== chaptersSignature
+        ) {
+          onStorySynced(res.story);
+        }
       })
       .catch((err) => {
         if (active) {
@@ -349,7 +385,7 @@ export function OutlineDrawer({
   };
 
   const handleDelete = (item: OutlineItem) => {
-    if (item.draftedChapterId) {
+    if (resolveLinkedChapter(item)) {
       setConfirmDeleteItem(item);
       return;
     }
@@ -672,9 +708,8 @@ export function OutlineDrawer({
           ) : (
             items.map((item, index) => {
               const isEditing = editingId === item.id;
-              const isDrafted = Boolean(
-                item.draftedChapterId && story.chapters.some((c) => c.id === item.draftedChapterId)
-              );
+              const linkedChapter = resolveLinkedChapter(item);
+              const isDrafted = Boolean(linkedChapter);
 
               return (
                 <div
@@ -792,11 +827,11 @@ export function OutlineDrawer({
                       )}
 
                       <div className="mt-3 flex items-center justify-end gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800">
-                        {isDrafted && item.draftedChapterId ? (
+                        {isDrafted && linkedChapter ? (
                           <button
                             type="button"
                             onClick={() => {
-                              onJumpToChapter(item.draftedChapterId!);
+                              onJumpToChapter(linkedChapter.id);
                               onClose();
                             }}
                             className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"

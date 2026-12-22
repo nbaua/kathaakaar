@@ -25,8 +25,8 @@ import { TopControlBar } from './components/TopControlBar';
 import type { WorkspaceView } from './components/TopControlBar';
 import { loadReaderPrefs, saveReaderPrefs, useReadAloud } from './hooks/useReadAloud';
 import type { ReaderPreferences } from './hooks/useReadAloud';
-import { loadRecentReads, saveRecentRead } from './utils/recentReads';
-import type { RecentReadEntry } from './utils/recentReads';
+import { isChapterMarkedRead } from './utils/recentReads';
+import type { ReadStateMap, RecentReadEntry } from './utils/recentReads';
 import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, isOpenRouterModelId } from './types';
 import type {
   AccessTier,
@@ -114,7 +114,15 @@ export default function App() {
   const [readerPrefs, setReaderPrefs] = useState<ReaderPreferences>(() => loadReaderPrefs());
   const [readerScrollProgress, setReaderScrollProgress] = useState(0);
   const [readerFocusMode, setReaderFocusMode] = useState(false);
-  const [recentReads, setRecentReads] = useState<RecentReadEntry[]>(() => loadRecentReads());
+  const [recentReads, setRecentReads] = useState<RecentReadEntry[]>([]);
+  const [readState, setReadState] = useState<ReadStateMap>({});
+  const [pendingUnread, setPendingUnread] = useState<
+    | { kind: 'story'; storyId: string; title: string }
+    | { kind: 'chapter'; storyId: string; chapterId: string; title: string; wasStoryFullyRead: boolean }
+    | null
+  >(null);
+  const manuallyUnreadRef = useRef<Set<string>>(new Set());
+  const autoMarkingChapterRef = useRef<Set<string>>(new Set());
   const [restoreRequest, setRestoreRequest] = useState<{
     chapterId: string;
     scrollPct: number;
@@ -122,6 +130,16 @@ export default function App() {
   } | null>(null);
   const saveProgressTimerRef = useRef<number | null>(null);
   const suppressProgressSaveRef = useRef(false);
+
+  // Remove any legacy localStorage reading progress keys from earlier versions
+  useEffect(() => {
+    try {
+      window.localStorage.removeItem('kathaakaar-read-state');
+      window.localStorage.removeItem('kathaakaar-recent-reads');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   useEffect(() => {
     saveReaderPrefs(readerPrefs);
@@ -235,6 +253,20 @@ export default function App() {
       const currentUser = meRes.user ?? null;
       setUser(currentUser);
       setStories(storiesRes.stories);
+      if (currentUser) {
+        void api
+          .getReadingState()
+          .then((res) => {
+            setReadState(res.readState);
+            setRecentReads(res.recentReads);
+          })
+          .catch(() => {
+            // keep empty state if unavailable
+          });
+      } else {
+        setReadState({});
+        setRecentReads([]);
+      }
       if (currentUser?.role === 'admin' || currentUser?.role === 'writer') {
         await loadStaffResources(currentUser.role);
       } else {
@@ -433,7 +465,9 @@ export default function App() {
     try {
       const [{ story }, progressRes] = await Promise.all([
         api.getStory(storyId),
-        api.getReadingProgress(storyId).catch(() => ({ progress: null })),
+        user
+          ? api.getReadingProgress(storyId).catch(() => ({ progress: null }))
+          : Promise.resolve({ progress: null }),
       ]);
 
       setActiveStory(story);
@@ -464,17 +498,25 @@ export default function App() {
       const targetChapter = targetChapterId
         ? story.chapters.find((c) => c.id === targetChapterId) ?? null
         : null;
-      if (targetChapter) {
+      if (user && targetChapter) {
         const initialPct =
           savedChapterExists && targetChapterId === saved!.chapterId ? saved!.scrollPct : 0;
-        saveRecentRead({
-          storyId: story.id,
-          chapterId: targetChapter.id,
-          chapterOrder: targetChapter.chapterOrder,
-          chapterTitle: targetChapter.title,
-          scrollPct: initialPct,
-        });
-        setRecentReads(loadRecentReads());
+        if (initialPct > 0 || targetChapter.chapterOrder > 1) {
+          setRecentReads((prev) => {
+            const others = prev.filter((item) => item.storyId !== story.id);
+            return [
+              {
+                storyId: story.id,
+                chapterId: targetChapter.id,
+                chapterOrder: targetChapter.chapterOrder,
+                chapterTitle: targetChapter.title,
+                scrollPct: Math.round(initialPct),
+                updatedAt: Date.now(),
+              },
+              ...others,
+            ];
+          });
+        }
       }
 
       if (savedChapterExists && targetChapterId === saved!.chapterId && saved!.scrollPct > 0) {
@@ -520,7 +562,16 @@ export default function App() {
       });
       showToast(`Signed in as ${nextUser.email || 'Reader'}.`);
     }
-    // Reload library so userReaction reflects the signed-in user's credentials+IP state
+    // Load SQLite-backed reading state and library reactions for the signed-in user
+    void api
+      .getReadingState()
+      .then((res) => {
+        setReadState(res.readState);
+        setRecentReads(res.recentReads);
+      })
+      .catch(() => {
+        // non-fatal refresh
+      });
     void api
       .listStories()
       .then((res) => setStories(res.stories))
@@ -547,6 +598,11 @@ export default function App() {
       // ignore network errors on logout cleanup
     }
     setUser(null);
+    setReadState({});
+    setRecentReads([]);
+    setPendingUnread(null);
+    manuallyUnreadRef.current.clear();
+    autoMarkingChapterRef.current.clear();
     setAccountModalTab(null);
     setSavedPrompts([]);
     setOpenRouterConfig({
@@ -577,13 +633,14 @@ export default function App() {
     showToast('Signed out.');
   };
 
-  // Persist reading position to SQLite (debounced on scroll, immediate on chapter switch)
+  // Persist reading position to SQLite (strictly for signed-in users)
   const persistReadingProgress = useCallback(
     (storyId: string, chapterId: string | null, scrollPct: number, immediate = false) => {
       if (saveProgressTimerRef.current !== null) {
         window.clearTimeout(saveProgressTimerRef.current);
         saveProgressTimerRef.current = null;
       }
+      if (!user) return;
       const clamped = Math.max(0, Math.min(100, Math.round(scrollPct * 10) / 10));
       const run = () => {
         void api.saveReadingProgress(storyId, chapterId, clamped).catch(() => {
@@ -596,7 +653,7 @@ export default function App() {
         saveProgressTimerRef.current = window.setTimeout(run, 650);
       }
     },
-    []
+    [user]
   );
 
   useEffect(() => {
@@ -607,26 +664,155 @@ export default function App() {
     };
   }, []);
 
+  const handleToggleStoryRead = useCallback(
+    (storyId: string, nextIsRead: boolean) => {
+      if (!user) return;
+      if (!nextIsRead) {
+        const target =
+          (activeStory && activeStory.id === storyId ? activeStory : null) ??
+          stories.find((s) => s.id === storyId);
+        setPendingUnread({
+          kind: 'story',
+          storyId,
+          title: target?.title ?? 'this story',
+        });
+        return;
+      }
+      for (const key of Array.from(manuallyUnreadRef.current)) {
+        if (key.startsWith(`${storyId}:`)) manuallyUnreadRef.current.delete(key);
+      }
+      void api
+        .setStoryRead(storyId, true)
+        .then((res) => {
+          setReadState(res.readState);
+          setRecentReads(res.recentReads);
+        })
+        .catch(() => {
+          showToast('Could not save reading status.');
+        });
+    },
+    [user, activeStory, stories]
+  );
+
+  const handleToggleChapterRead = useCallback(
+    (chapterId: string, nextIsRead: boolean) => {
+      if (!user || !activeStory) return;
+      const chapter = activeStory.chapters.find((c) => c.id === chapterId);
+      const allChapterIds = activeStory.chapters.map((c) => c.id);
+      if (!nextIsRead) {
+        const existing = readState[activeStory.id];
+        const wasStoryFullyRead = Boolean(
+          existing?.manuallyRead ||
+            (allChapterIds.length > 0 &&
+              allChapterIds.every((id) => existing?.readChapterIds.includes(id)))
+        );
+        setPendingUnread({
+          kind: 'chapter',
+          storyId: activeStory.id,
+          chapterId,
+          title: chapter?.title ?? 'this chapter',
+          wasStoryFullyRead,
+        });
+        return;
+      }
+      manuallyUnreadRef.current.delete(`${activeStory.id}:${chapterId}`);
+      void api
+        .setChapterRead(activeStory.id, chapterId, true)
+        .then((res) => {
+          setReadState(res.readState);
+          setRecentReads(res.recentReads);
+        })
+        .catch(() => {
+          showToast('Could not save chapter reading status.');
+        });
+    },
+    [user, activeStory, readState]
+  );
+
+  const confirmPendingUnread = useCallback(() => {
+    if (!pendingUnread || !user) {
+      setPendingUnread(null);
+      return;
+    }
+    if (pendingUnread.kind === 'story') {
+      const { storyId } = pendingUnread;
+      for (const key of Array.from(manuallyUnreadRef.current)) {
+        if (key.startsWith(`${storyId}:`)) manuallyUnreadRef.current.delete(key);
+      }
+      void api
+        .setStoryRead(storyId, false)
+        .then((res) => {
+          setReadState(res.readState);
+          setRecentReads(res.recentReads);
+        })
+        .catch(() => {
+          showToast('Could not reset reading status.');
+        });
+    } else {
+      const { storyId, chapterId } = pendingUnread;
+      manuallyUnreadRef.current.add(`${storyId}:${chapterId}`);
+      void api
+        .setChapterRead(storyId, chapterId, false)
+        .then((res) => {
+          setReadState(res.readState);
+          setRecentReads(res.recentReads);
+        })
+        .catch(() => {
+          showToast('Could not reset chapter reading status.');
+        });
+    }
+    setPendingUnread(null);
+  }, [pendingUnread, user]);
+
   const handleReaderScrollProgress = useCallback(
     (pct: number) => {
       setReaderScrollProgress(pct);
-      if (suppressProgressSaveRef.current) return;
+      if (!user || suppressProgressSaveRef.current) return;
       if (view === 'reader' && activeStory && activeChapterId) {
         persistReadingProgress(activeStory.id, activeChapterId, pct, false);
         const chapter = activeStory.chapters.find((c) => c.id === activeChapterId);
         if (chapter) {
-          saveRecentRead({
-            storyId: activeStory.id,
-            chapterId: chapter.id,
-            chapterOrder: chapter.chapterOrder,
-            chapterTitle: chapter.title,
-            scrollPct: pct,
+          const rounded = Math.max(0, Math.min(100, Math.round(pct)));
+          setRecentReads((prev) => {
+            const others = prev.filter((item) => item.storyId !== activeStory.id);
+            return [
+              {
+                storyId: activeStory.id,
+                chapterId: chapter.id,
+                chapterOrder: chapter.chapterOrder,
+                chapterTitle: chapter.title,
+                scrollPct: rounded,
+                updatedAt: Date.now(),
+              },
+              ...others,
+            ];
           });
-          setRecentReads(loadRecentReads());
+          const key = `${activeStory.id}:${chapter.id}`;
+          if (
+            !chapter.isLocked &&
+            pct >= 85 &&
+            !manuallyUnreadRef.current.has(key) &&
+            !isChapterMarkedRead(activeStory.id, chapter.id, readState) &&
+            !autoMarkingChapterRef.current.has(key)
+          ) {
+            autoMarkingChapterRef.current.add(key);
+            void api
+              .setChapterRead(activeStory.id, chapter.id, true)
+              .then((res) => {
+                setReadState(res.readState);
+                setRecentReads(res.recentReads);
+              })
+              .catch(() => {
+                // allow retry on next scroll if network fails
+              })
+              .finally(() => {
+                autoMarkingChapterRef.current.delete(key);
+              });
+          }
         }
       }
     },
-    [view, activeStory, activeChapterId, persistReadingProgress]
+    [user, view, activeStory, activeChapterId, readState, persistReadingProgress]
   );
 
   const handleReaderSelectChapter = useCallback(
@@ -634,22 +820,29 @@ export default function App() {
       setRestoreRequest(null);
       setActiveChapterId(chapterId);
       setBrainstormPaths([]);
-      if (activeStory) {
+      if (user && activeStory) {
+        manuallyUnreadRef.current.delete(`${activeStory.id}:${chapterId}`);
         persistReadingProgress(activeStory.id, chapterId, 0, true);
         const chapter = activeStory.chapters.find((c) => c.id === chapterId);
         if (chapter) {
-          saveRecentRead({
-            storyId: activeStory.id,
-            chapterId: chapter.id,
-            chapterOrder: chapter.chapterOrder,
-            chapterTitle: chapter.title,
-            scrollPct: 0,
+          setRecentReads((prev) => {
+            const others = prev.filter((item) => item.storyId !== activeStory.id);
+            return [
+              {
+                storyId: activeStory.id,
+                chapterId: chapter.id,
+                chapterOrder: chapter.chapterOrder,
+                chapterTitle: chapter.title,
+                scrollPct: 0,
+                updatedAt: Date.now(),
+              },
+              ...others,
+            ];
           });
-          setRecentReads(loadRecentReads());
         }
       }
     },
-    [activeStory, persistReadingProgress]
+    [user, activeStory, persistReadingProgress]
   );
 
   const handleRestoreApplied = useCallback(() => {
@@ -925,15 +1118,12 @@ export default function App() {
     setConfirmState({ kind: 'chapter', id: chapterId, title });
   };
 
-  const handleMoveChapter = async (chapterId: string, direction: 'up' | 'down') => {
+  const handleMoveChapter = (chapterId: string, direction: 'up' | 'down') => {
     if (!activeStory) return;
     const ids = activeStory.chapters.map((c) => c.id);
     const idx = ids.indexOf(chapterId);
     const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
     if (idx === -1 || swapIdx < 0 || swapIdx >= ids.length) return;
-    const nextIds = [...ids];
-    [nextIds[idx], nextIds[swapIdx]] = [nextIds[swapIdx], nextIds[idx]];
-
     setReorderConfirm({ chapterId, direction });
   };
 
@@ -970,17 +1160,32 @@ export default function App() {
       const totalWords = chapters.reduce((sum, c) => sum + c.wordCount, 0);
       return { ...prev, chapters, totalWords, updatedAt: updated.updatedAt };
     });
-    setStories((prev) =>
-      prev.map((s) =>
-        s.id === updated.storyId
-          ? {
-              ...s,
-              updatedAt: updated.updatedAt,
-            }
-          : s
-      )
-    );
   }, []);
+
+  useEffect(() => {
+    if (!activeStory) return;
+    setStories((prev) => {
+      let changed = false;
+      const next = prev.map((s) => {
+        if (s.id !== activeStory.id) return s;
+        if (
+          s.chapterCount === activeStory.chapterCount &&
+          s.totalWords === activeStory.totalWords &&
+          s.updatedAt === activeStory.updatedAt
+        ) {
+          return s;
+        }
+        changed = true;
+        return {
+          ...s,
+          chapterCount: activeStory.chapterCount,
+          totalWords: activeStory.totalWords,
+          updatedAt: activeStory.updatedAt,
+        };
+      });
+      return changed ? next : prev;
+    });
+  }, [activeStory?.id, activeStory?.chapterCount, activeStory?.totalWords, activeStory?.updatedAt]);
 
   const activeChapter =
     activeStory?.chapters.find((c) => c.id === activeChapterId) ?? activeStory?.chapters[0] ?? null;
@@ -1422,6 +1627,9 @@ export default function App() {
               canManageStory={canManageStory}
               isAuthenticated={Boolean(user)}
               recentReads={recentReads}
+              readState={readState}
+              onToggleStoryRead={user ? handleToggleStoryRead : undefined}
+              onRequestSignIn={(reason) => setAuthModal({ tab: 'reader', reason })}
               onOpenStory={(id, chapterId) => void handleOpenStory(id, chapterId)}
               onCreateNew={() => setStoryModal('create')}
               onDeleteStory={(id, title) => void handleDeleteStory(id, title)}
@@ -1439,6 +1647,10 @@ export default function App() {
               stories={stories}
               mode={view === 'reader' || !canEditActiveStory ? 'reader' : 'editor'}
               activeChapterId={activeChapter?.id ?? null}
+              readChapterIds={user ? readState[activeStory.id]?.readChapterIds ?? [] : []}
+              isStoryManuallyRead={user ? Boolean(readState[activeStory.id]?.manuallyRead) : false}
+              showReadProgress={Boolean(user)}
+              onToggleChapterRead={user ? handleToggleChapterRead : undefined}
               onOpenStory={(id) => void handleOpenStory(id)}
               onReactToStory={(r) => void handleReactToStory(r)}
               reactingStory={reactingStory}
@@ -1672,6 +1884,14 @@ export default function App() {
                   prevChapter={prevChapter}
                   nextChapter={nextChapter}
                   onSelectChapter={handleReaderSelectChapter}
+                  isChapterRead={
+                    user ? isChapterMarkedRead(activeStory.id, activeChapter.id, readState) : false
+                  }
+                  onToggleChapterRead={
+                    user
+                      ? (nextIsRead) => handleToggleChapterRead(activeChapter.id, nextIsRead)
+                      : undefined
+                  }
                   prefs={readerPrefs}
                   onScrollProgressChange={handleReaderScrollProgress}
                   restoreRequest={restoreRequest}
@@ -1863,6 +2083,28 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {pendingUnread && (
+        <ConfirmDialog
+          title={
+            pendingUnread.kind === 'story' ? 'Mark story as unread?' : 'Mark chapter as unread?'
+          }
+          message={
+            pendingUnread.kind === 'story'
+              ? `Your reading status and progress for “${pendingUnread.title}” (including all read chapters and saved position) will be lost. This cannot be undone.`
+              : `Your reading status for “${pendingUnread.title}” will be lost${
+                  pendingUnread.wasStoryFullyRead
+                    ? ', and this story will no longer be marked as fully read'
+                    : ''
+                }. This cannot be undone.`
+          }
+          confirmLabel="Mark as unread"
+          cancelLabel="Keep reading status"
+          destructive
+          onConfirm={confirmPendingUnread}
+          onCancel={() => setPendingUnread(null)}
+        />
       )}
 
       {reorderConfirm && (

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   BookOpen,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -17,7 +18,8 @@ import {
 } from 'lucide-react';
 import { AuthorTooltip } from './AuthorTooltip';
 import { CoverImage } from './CoverImage';
-import type { RecentReadEntry } from '../utils/recentReads';
+import { getStoryReadProgress } from '../utils/recentReads';
+import type { ReadStateMap, RecentReadEntry } from '../utils/recentReads';
 import type { AccessTier, Story } from '../types';
 
 interface LibraryViewProps {
@@ -27,12 +29,16 @@ interface LibraryViewProps {
   canManageStory: (story: Story) => boolean;
   isAuthenticated: boolean;
   recentReads?: RecentReadEntry[];
+  readState?: ReadStateMap;
+  onToggleStoryRead?: (storyId: string, nextIsRead: boolean) => void;
+  onRequestSignIn?: (reason?: string) => void;
   onOpenStory: (storyId: string, chapterId?: string) => void;
   onCreateNew: () => void;
   onDeleteStory: (storyId: string, title: string) => void;
 }
 
-type SortOption = 'newest' | 'views' | 'likes' | 'longest' | 'title';
+type SortOption = 'newest' | 'unread' | 'views' | 'likes' | 'longest' | 'title';
+type ReadFilterOption = '' | 'unread' | 'read';
 
 const PAGE_SIZE = 6;
 
@@ -55,6 +61,9 @@ export function LibraryView({
   canManageStory,
   isAuthenticated,
   recentReads = [],
+  readState = {},
+  onToggleStoryRead,
+  onRequestSignIn,
   onOpenStory,
   onCreateNew,
   onDeleteStory,
@@ -91,19 +100,69 @@ export function LibraryView({
   const [genreFilter, setGenreFilter] = useState('');
   const [languageFilter, setLanguageFilter] = useState('');
   const [tierFilter, setTierFilter] = useState<'' | AccessTier>('');
+  const [readFilter, setReadFilter] = useState<ReadFilterOption>('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [page, setPage] = useState(1);
 
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setReadFilter('');
+      setSortBy((prev) => (prev === 'unread' ? 'newest' : prev));
+    }
+  }, [isAuthenticated]);
+
   const resumeItems = useMemo(() => {
+    if (!isAuthenticated) return [];
     const storyMap = new Map(stories.map((s) => [s.id, s]));
-    return recentReads
-      .map((entry) => {
-        const story = storyMap.get(entry.storyId);
-        return story ? { entry, story } : null;
-      })
-      .filter((item): item is { entry: RecentReadEntry; story: Story } => item !== null)
-      .slice(0, 3);
-  }, [recentReads, stories]);
+    const items: Array<{
+      story: Story;
+      entry: RecentReadEntry | null;
+      readCount: number;
+      totalCount: number;
+      pct: number;
+      updatedAt: number;
+    }> = [];
+    const seen = new Set<string>();
+
+    for (const entry of recentReads) {
+      const story = storyMap.get(entry.storyId);
+      if (!story || seen.has(story.id)) continue;
+      const progress = getStoryReadProgress(story, readState);
+      if (progress.isRead) continue;
+      const hasStarted =
+        entry.scrollPct > 0 || entry.chapterOrder > 1 || progress.readCount > 0;
+      if (!hasStarted) continue;
+      seen.add(story.id);
+      items.push({
+        story,
+        entry,
+        readCount: progress.readCount,
+        totalCount: progress.totalCount,
+        pct: progress.readCount > 0 ? progress.pct : entry.scrollPct,
+        updatedAt: entry.updatedAt,
+      });
+    }
+
+    for (const story of stories) {
+      if (seen.has(story.id)) continue;
+      const entryState = readState[story.id];
+      if (!entryState) continue;
+      const progress = getStoryReadProgress(story, readState);
+      if (progress.readCount > 0 && !progress.isRead) {
+        seen.add(story.id);
+        items.push({
+          story,
+          entry: null,
+          readCount: progress.readCount,
+          totalCount: progress.totalCount,
+          pct: progress.pct,
+          updatedAt: entryState.updatedAt,
+        });
+      }
+    }
+
+    return items.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3);
+  }, [isAuthenticated, recentReads, stories, readState]);
 
   const availableGenres = useMemo(
     () =>
@@ -122,6 +181,11 @@ export function LibraryView({
       if (genreFilter && s.genre !== genreFilter) return false;
       if (languageFilter && s.language !== languageFilter) return false;
       if (tierFilter && s.accessTier !== tierFilter) return false;
+      if (isAuthenticated && readFilter) {
+        const read = getStoryReadProgress(s, readState).isRead;
+        if (readFilter === 'read' && !read) return false;
+        if (readFilter === 'unread' && read) return false;
+      }
       if (q) {
         const hay = `${s.title} ${s.authorName ?? ''} ${s.synopsis} ${s.genre ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -131,6 +195,18 @@ export function LibraryView({
 
     const sorted = [...matched];
     switch (sortBy) {
+      case 'unread':
+        if (isAuthenticated) {
+          sorted.sort((a, b) => {
+            const aRead = getStoryReadProgress(a, readState).isRead ? 1 : 0;
+            const bRead = getStoryReadProgress(b, readState).isRead ? 1 : 0;
+            if (aRead !== bRead) return aRead - bRead;
+            return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+          });
+        } else {
+          sorted.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+        }
+        break;
       case 'views':
         sorted.sort((a, b) => (b.viewCount ?? 0) - (a.viewCount ?? 0));
         break;
@@ -149,13 +225,15 @@ export function LibraryView({
         break;
     }
     return sorted;
-  }, [stories, searchQuery, genreFilter, languageFilter, tierFilter, sortBy]);
+  }, [isAuthenticated, stories, searchQuery, genreFilter, languageFilter, tierFilter, readFilter, readState, sortBy]);
 
-  const hasFilters = Boolean(searchQuery.trim() || genreFilter || languageFilter || tierFilter);
+  const hasFilters = Boolean(
+    searchQuery.trim() || genreFilter || languageFilter || tierFilter || (isAuthenticated && readFilter)
+  );
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, genreFilter, languageFilter, tierFilter, sortBy]);
+  }, [searchQuery, genreFilter, languageFilter, tierFilter, readFilter, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filteredStories.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -169,6 +247,7 @@ export function LibraryView({
     setGenreFilter('');
     setLanguageFilter('');
     setTierFilter('');
+    setReadFilter('');
     setSortBy('newest');
     setPage(1);
   };
@@ -295,8 +374,8 @@ export function LibraryView({
         </div>
       </section>
 
-      {/* Continue Reading Shelf */}
-      {resumeItems.length > 0 && (
+      {/* Continue Reading Shelf (signed-in users) or subtle sign-in hint */}
+      {isAuthenticated && resumeItems.length > 0 ? (
         <section className="mt-10 border-t border-slate-200/80 pt-8 dark:border-slate-800">
           <div className="mb-4 flex items-center gap-2">
             <Clock className="h-4 w-4 text-teal-800 dark:text-teal-400" />
@@ -305,11 +384,11 @@ export function LibraryView({
             </h2>
           </div>
           <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
-            {resumeItems.map(({ entry, story }) => (
+            {resumeItems.map(({ entry, story, readCount, totalCount, pct }) => (
               <button
                 key={story.id}
                 type="button"
-                onClick={() => onOpenStory(story.id, entry.chapterId)}
+                onClick={() => onOpenStory(story.id, entry?.chapterId)}
                 className="group flex items-center gap-3.5 rounded-xl border border-slate-200 bg-white p-3 text-left transition-all hover:border-teal-700/50 hover:shadow-sm dark:border-slate-800 dark:bg-[#12171E] dark:hover:border-teal-500/50"
               >
                 <div className="relative h-14 w-12 shrink-0 overflow-hidden rounded-md bg-slate-200 dark:bg-slate-800">
@@ -325,17 +404,23 @@ export function LibraryView({
                     {story.title}
                   </p>
                   <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
-                    Ch {entry.chapterOrder} · {entry.chapterTitle}
+                    {readCount > 0 && totalCount > 0
+                      ? `${readCount}/${totalCount} chapters read${entry ? ` · Ch ${entry.chapterOrder}` : ''}`
+                      : entry
+                      ? `Ch ${entry.chapterOrder} · ${entry.chapterTitle}`
+                      : 'In progress'}
                   </p>
                   <div className="mt-2 flex items-center gap-2">
                     <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
                       <div
-                        className="h-full rounded-full bg-teal-700 dark:bg-teal-400"
-                        style={{ width: `${Math.max(4, entry.scrollPct)}%` }}
+                        className={`h-full rounded-full ${
+                          readCount > 0 ? 'bg-amber-400' : 'bg-teal-700 dark:bg-teal-400'
+                        }`}
+                        style={{ width: `${Math.max(4, pct)}%` }}
                       />
                     </div>
                     <span className="font-mono text-[10px] tabular-nums text-slate-500 dark:text-slate-400">
-                      {entry.scrollPct}%
+                      {pct}%
                     </span>
                   </div>
                 </div>
@@ -343,7 +428,23 @@ export function LibraryView({
             ))}
           </div>
         </section>
-      )}
+      ) : !isAuthenticated && stories.length > 0 ? (
+        <div className="mt-8 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/70 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-[#11161D]/70 dark:text-slate-400">
+          <span className="inline-flex items-center gap-2">
+            <Clock className="h-3.5 w-3.5 shrink-0 text-teal-800 dark:text-teal-400" />
+            Sign in to save your reading progress and continue stories across sessions.
+          </span>
+          {onRequestSignIn && (
+            <button
+              type="button"
+              onClick={() => onRequestSignIn('Sign in to save your reading progress and pick up where you left off.')}
+              className="font-medium text-teal-800 transition-colors hover:text-teal-950 hover:underline dark:text-teal-400 dark:hover:text-teal-300"
+            >
+              Sign in
+            </button>
+          )}
+        </div>
+      ) : null}
 
       {/* Our Latest Stories + Search / Filter Controls */}
       <section className="mt-12 border-t border-slate-200/80 pt-10 dark:border-slate-800">
@@ -354,7 +455,7 @@ export function LibraryView({
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {filteredStories.length === stories.length
-                ? `${stories.length} ${stories.length === 1 ? 'story' : 'stories'} ready to read`
+                ? `${stories.length} ${stories.length === 1 ? 'story' : 'stories'}`
                 : `Showing ${filteredStories.length} of ${stories.length} stories`}
             </p>
           </div>
@@ -417,6 +518,19 @@ export function LibraryView({
               <option value="premium">Premium</option>
             </select>
 
+            {isAuthenticated && (
+              <select
+                value={readFilter}
+                onChange={(e) => setReadFilter(e.target.value as ReadFilterOption)}
+                aria-label="Filter by read status"
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="">All status</option>
+                <option value="unread">Unread</option>
+                <option value="read">Read</option>
+              </select>
+            )}
+
             <select
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as SortOption)}
@@ -424,6 +538,7 @@ export function LibraryView({
               className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               <option value="newest">Sort: Newest</option>
+              {isAuthenticated && <option value="unread">Sort: Unread first</option>}
               <option value="views">Sort: Most viewed</option>
               <option value="likes">Sort: Most liked</option>
               <option value="longest">Sort: Longest</option>
@@ -491,28 +606,70 @@ export function LibraryView({
         ) : (
           <>
             <div
-              key={`${safePage}-${searchQuery}-${genreFilter}-${languageFilter}-${tierFilter}-${sortBy}`}
+              key={`${safePage}-${searchQuery}-${genreFilter}-${languageFilter}-${tierFilter}-${readFilter}-${sortBy}`}
               className="grid gap-6 md:grid-cols-2 lg:grid-cols-3"
             >
-              {pagedStories.map((story, idx) => (
+              {pagedStories.map((story, idx) => {
+                const progress = getStoryReadProgress(story, readState);
+                const isRead = progress.isRead;
+                return (
                 <article
                   key={story.id}
                   style={{ animationDelay: `${Math.min(idx * 65, 360)}ms` }}
                   className="kk-card-enter group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-all duration-300 hover:-translate-y-1 hover:border-teal-700/50 hover:shadow-lg dark:border-slate-800 dark:bg-[#12171E] dark:hover:border-teal-500/50 dark:hover:shadow-black/40"
                 >
-                  <button
-                    type="button"
-                    onClick={() => onOpenStory(story.id)}
-                    className="relative aspect-[16/10] w-full overflow-hidden bg-slate-200 text-left dark:bg-slate-800"
-                  >
-                    <CoverImage
-                      src={story.coverImage}
-                      alt={`Cover illustration for ${story.title}`}
-                      crop={story.coverCrop}
-                      title={story.title}
-                      imgClassName="transition-transform duration-500 ease-out group-hover:scale-[1.05]"
-                    />
-                  </button>
+                  <div className="relative aspect-[16/10] w-full overflow-hidden bg-slate-200 dark:bg-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => onOpenStory(story.id)}
+                      className="block h-full w-full text-left"
+                    >
+                      <CoverImage
+                        src={story.coverImage}
+                        alt={`Cover illustration for ${story.title}`}
+                        crop={story.coverCrop}
+                        title={story.title}
+                        imgClassName="transition-transform duration-500 ease-out group-hover:scale-[1.05]"
+                      />
+                    </button>
+                    {isAuthenticated && progress.readCount > 0 && !isRead && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-x-0 bottom-0 h-1 bg-slate-950/35"
+                      >
+                        <div
+                          className="h-full bg-amber-400 transition-[width] duration-300"
+                          style={{ width: `${Math.max(4, progress.pct)}%` }}
+                        />
+                      </div>
+                    )}
+                    {isAuthenticated && onToggleStoryRead ? (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleStoryRead(story.id, !isRead);
+                        }}
+                        aria-label={isRead ? `Mark ${story.title} as unread` : `Mark ${story.title} as read`}
+                        title={isRead ? 'Read — click to mark unread' : 'Mark as read'}
+                        className={`absolute top-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-full shadow-md transition-all focus-visible:opacity-100 ${
+                          isRead
+                            ? 'bg-amber-400 text-slate-950 ring-2 ring-white/85 hover:bg-amber-300 dark:ring-slate-950/75'
+                            : 'bg-slate-950/45 text-white/90 opacity-0 ring-1 ring-white/45 backdrop-blur-sm group-hover:opacity-100 hover:bg-amber-400 hover:text-slate-950 hover:ring-amber-200'
+                        }`}
+                      >
+                        <Check className={`h-4 w-4 ${isRead ? 'stroke-[3]' : 'stroke-[2.25]'}`} />
+                      </button>
+                    ) : isAuthenticated && isRead ? (
+                      <span
+                        aria-label="Read"
+                        title="Read"
+                        className="pointer-events-none absolute top-2.5 right-2.5 flex h-7 w-7 items-center justify-center rounded-full bg-amber-400 text-slate-950 shadow-md ring-2 ring-white/85 dark:ring-slate-950/75"
+                      >
+                        <Check className="h-4 w-4 stroke-[3]" />
+                      </span>
+                    ) : null}
+                  </div>
 
                   <div className="flex flex-1 flex-col p-5">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
@@ -595,6 +752,11 @@ export function LibraryView({
                     <div className="mt-2.5 flex items-center justify-between border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-slate-800/80 dark:text-slate-400">
                       <span className="font-mono tabular-nums">
                         {story.chapterCount} ch · {story.totalWords.toLocaleString()} w · ~{Math.max(1, Math.round(story.totalWords / 220))}m · {formatUpdatedDate(story.updatedAt)}
+                        {isAuthenticated && progress.readCount > 0 && !isRead && (
+                          <span className="ml-1.5 text-amber-700 dark:text-amber-400">
+                            · {progress.readCount}/{progress.totalCount} read
+                          </span>
+                        )}
                       </span>
                       {canManageStory(story) && (
                         <button
@@ -609,7 +771,8 @@ export function LibraryView({
                     </div>
                   </div>
                 </article>
-              ))}
+                );
+              })}
             </div>
 
             {/* Pagination */}

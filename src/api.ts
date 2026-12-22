@@ -219,11 +219,6 @@ export const api = {
       method: 'PATCH',
     }),
 
-  deletePrompt: (id: string) =>
-    request<{ deleted: boolean }>(`/api/prompts/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
-
   generateStory: (payload: {
     storyId: string;
     prompt: string;
@@ -322,7 +317,9 @@ export const api = {
     ),
 
   listOutline: (storyId: string) =>
-    request<{ outline: OutlineItem[] }>(`/api/stories/${encodeURIComponent(storyId)}/outline`),
+    request<{ outline: OutlineItem[]; story?: StoryDetail | null }>(
+      `/api/stories/${encodeURIComponent(storyId)}/outline`
+    ),
 
   addOutlineItem: (
     storyId: string,
@@ -481,12 +478,6 @@ export const api = {
 
   getMe: () => request<{ user: AuthUser | null }>('/api/auth/me'),
 
-  adminLogin: (username: string, password: string) =>
-    request<{ user: AuthUser }>('/api/auth/admin-login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    }),
-
   writerLogin: (username: string, password: string) =>
     request<{ user: AuthUser }>('/api/auth/writer-login', {
       method: 'POST',
@@ -526,6 +517,30 @@ export const api = {
         body: JSON.stringify({ chapterId, scrollPct }),
       }
     ),
+
+  getReadingState: () =>
+    request<{
+      readState: import('./utils/recentReads').ReadStateMap;
+      recentReads: import('./utils/recentReads').RecentReadEntry[];
+    }>('/api/account/reading-state'),
+
+  setStoryRead: (storyId: string, isRead: boolean) =>
+    request<{
+      readState: import('./utils/recentReads').ReadStateMap;
+      recentReads: import('./utils/recentReads').RecentReadEntry[];
+    }>(`/api/account/reading-state/story/${encodeURIComponent(storyId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ isRead }),
+    }),
+
+  setChapterRead: (storyId: string, chapterId: string, isRead: boolean) =>
+    request<{
+      readState: import('./utils/recentReads').ReadStateMap;
+      recentReads: import('./utils/recentReads').RecentReadEntry[];
+    }>(`/api/account/reading-state/chapter/${encodeURIComponent(chapterId)}`, {
+      method: 'POST',
+      body: JSON.stringify({ storyId, isRead }),
+    }),
 
   getAccountSummary: () =>
     request<AccountSummary>('/api/account/summary'),

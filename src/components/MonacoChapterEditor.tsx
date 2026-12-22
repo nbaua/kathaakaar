@@ -132,7 +132,7 @@ export function MonacoChapterEditor({
     }
   }, [chapter.id]);
 
-  // Also sync if chapter content changed externally (e.g., merge or restore)
+  // Also sync if chapter content or title changed externally (e.g., outline rename, merge, or restore)
   useEffect(() => {
     if (saveState === 'saved' && chapter.content !== content) {
       setContent(chapter.content);
@@ -140,7 +140,7 @@ export function MonacoChapterEditor({
     if (saveState === 'saved' && chapter.title !== title) {
       setTitle(chapter.title);
     }
-  }, [chapter.updatedAt]);
+  }, [chapter.updatedAt, chapter.title]);
 
   const persistChapter = useCallback(
     async (nextTitle: string, nextContent: string, saveRevisionNote?: string) => {

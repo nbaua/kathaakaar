@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Eye, Lock } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Eye, Lock } from 'lucide-react';
 import type { AccessTier, Chapter, ReactionType } from '../types';
 import type { ReaderPreferences } from '../hooks/useReadAloud';
 import { ReactionBar } from './ReactionBar';
@@ -12,6 +12,8 @@ interface ReaderViewProps {
   prevChapter: Chapter | null;
   nextChapter: Chapter | null;
   onSelectChapter: (chapterId: string) => void;
+  isChapterRead?: boolean;
+  onToggleChapterRead?: (nextIsRead: boolean) => void;
   onReactToChapter: (reaction: ReactionType) => void;
   reactingChapter?: boolean;
   prefs: ReaderPreferences;
@@ -49,6 +51,8 @@ export function ReaderView({
   prevChapter,
   nextChapter,
   onSelectChapter,
+  isChapterRead = false,
+  onToggleChapterRead,
   onReactToChapter,
   reactingChapter = false,
   prefs,
@@ -219,12 +223,28 @@ export function ReaderView({
             />
           )}
 
-          {/* Live Chapter Reaction Bar */}
+          {/* Live Chapter Reaction Bar & Read Toggle */}
           {!chapter.isLocked && (
             <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-5 dark:border-slate-800/80">
-              <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Enjoyed this chapter?
-              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Enjoyed this chapter?
+                </span>
+                {onToggleChapterRead && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleChapterRead(!isChapterRead)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                      isChapterRead
+                        ? 'border-amber-400/80 bg-amber-400/20 text-amber-900 hover:bg-amber-400/30 dark:border-amber-400/60 dark:bg-amber-400/15 dark:text-amber-200'
+                        : 'border-slate-300 bg-white text-slate-600 hover:border-amber-400 hover:text-amber-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-amber-400/60 dark:hover:text-amber-300'
+                    }`}
+                  >
+                    <Check className={`h-3.5 w-3.5 ${isChapterRead ? 'stroke-[3]' : ''}`} />
+                    {isChapterRead ? 'Marked read' : 'Mark as read'}
+                  </button>
+                )}
+              </div>
               <ReactionBar
                 views={chapter.viewCount ?? 0}
                 likes={chapter.likeCount ?? 0}
