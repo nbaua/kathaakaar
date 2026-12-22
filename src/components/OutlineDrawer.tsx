@@ -205,7 +205,7 @@ export function OutlineDrawer({
   const syncNow = async (includeStory = true) => {
     setSyncing(true);
     try {
-      const outlineRes = await api.listOutline(story.id);
+      const outlineRes = await api.syncOutline(story.id);
       setItems(outlineRes.outline);
       if (includeStory && onStorySynced) {
         if (outlineRes.story) {

@@ -651,6 +651,11 @@ function handleRouteError(res: express.Response, err: unknown): void {
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('etag');
+  app.use('/api', (_req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '6mb' }));
 
   // Attach authenticated user (if valid 6-hour SQLite session cookie exists)
@@ -1714,6 +1719,20 @@ async function startServer(): Promise<void> {
       const outline = listOutline(req.params.id);
       const refreshedStory = getStoryDetail(req.params.id);
       res.json({ outline, story: refreshedStory });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/sync-outline', requireWriterOrAdmin, (req, res) => {
+    try {
+      const story = ensureCanManageStory(req, res, req.params.id);
+      if (!story) return;
+      syncOutlineWithChapters(req.params.id, { orderSource: 'chapters' });
+      res.json({
+        outline: listOutline(req.params.id),
+        story: getStoryDetail(req.params.id),
+      });
     } catch (err) {
       handleRouteError(res, err);
     }

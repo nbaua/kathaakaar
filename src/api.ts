@@ -321,6 +321,12 @@ export const api = {
       `/api/stories/${encodeURIComponent(storyId)}/outline`
     ),
 
+  syncOutline: (storyId: string) =>
+    request<{ outline: OutlineItem[]; story?: StoryDetail | null }>(
+      `/api/stories/${encodeURIComponent(storyId)}/sync-outline`,
+      { method: 'POST' }
+    ),
+
   addOutlineItem: (
     storyId: string,
     payload: { title: string; arcStage?: string; summary?: string }
