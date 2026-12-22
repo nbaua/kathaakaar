@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_READER_PREFS,
   FONT_SCALE_STEPS,
+  SPEECH_RATES,
 } from '../hooks/useReadAloud';
 import type { ReadAloudStatus, ReaderPreferences } from '../hooks/useReadAloud';
 
@@ -28,7 +29,7 @@ interface ReaderDockProps {
   readAloudRate: number;
   onToggleReadAloud: () => void;
   onStopReadAloud: () => void;
-  onCycleRate: () => void;
+  onChangeRate: (rate: number) => void;
   canPrev: boolean;
   canNext: boolean;
   onFirstChapter: () => void;
@@ -50,7 +51,7 @@ export function ReaderDock({
   readAloudRate,
   onToggleReadAloud,
   onStopReadAloud,
-  onCycleRate,
+  onChangeRate,
   canPrev,
   canNext,
   onFirstChapter,
@@ -215,16 +216,20 @@ export function ReaderDock({
             </button>
           )}
 
-          <button
-            type="button"
+          <select
+            value={readAloudRate}
             disabled={!readAloudSupported}
-            onClick={onCycleRate}
-            title="Change reading speed"
+            onChange={(event) => onChangeRate(Number(event.target.value))}
+            title="Reading speed"
             aria-label={`Reading speed ${readAloudRate}x`}
-            className="rounded-md px-1.5 py-1 font-mono text-[11px] tabular-nums text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="rounded-md border-0 bg-transparent px-1 py-1 font-mono text-[11px] tabular-nums text-slate-600 outline-none hover:bg-slate-200/70 disabled:opacity-40 dark:text-slate-400 dark:hover:bg-slate-800"
           >
-            {readAloudRate}×
-          </button>
+            {SPEECH_RATES.map((speed) => (
+              <option key={speed} value={speed}>
+                {speed}×
+              </option>
+            ))}
+          </select>
         </div>
 
         <span className="mx-1 h-4 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true" />

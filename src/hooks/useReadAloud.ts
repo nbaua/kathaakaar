@@ -21,7 +21,7 @@ export const DEFAULT_READER_PREFS: ReaderPreferences = {
 };
 
 export const FONT_SCALE_STEPS = [90, 100, 115, 130, 150, 175] as const;
-export const SPEECH_RATES = [0.85, 1, 1.25, 1.5] as const;
+export const SPEECH_RATES = [0.5, 1, 1.5, 2, 3] as const;
 
 const STORAGE_KEY = 'kathaakaar-reader-prefs';
 
@@ -97,11 +97,13 @@ export function useReadAloud(chapterKey: string | null, title: string, content: 
   const [status, setStatus] = useState<ReadAloudStatus>('idle');
   const [rate, setRate] = useState<number>(1);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const spokenOffsetRef = useRef(0);
 
   const stop = useCallback(() => {
     if (!supported) return;
-    window.speechSynthesis.cancel();
     utteranceRef.current = null;
+    spokenOffsetRef.current = 0;
+    window.speechSynthesis.cancel();
     setStatus('idle');
   }, [supported]);
 
@@ -119,14 +121,24 @@ export function useReadAloud(chapterKey: string | null, title: string, content: 
   }, [supported]);
 
   const startSpeaking = useCallback(
-    (nextRate: number) => {
+    (nextRate: number, startOffset = 0) => {
       if (!supported) return;
       const text = stripMarkdownForSpeech(title, content);
       if (!text) return;
+      const safeOffset = Math.max(0, Math.min(startOffset, text.length));
+      if (safeOffset >= text.length) {
+        utteranceRef.current = null;
+        spokenOffsetRef.current = 0;
+        setStatus('idle');
+        return;
+      }
 
+      utteranceRef.current = null;
       window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
+      const remainingText = text.slice(safeOffset);
+      const utterance = new SpeechSynthesisUtterance(remainingText);
       utterance.rate = nextRate;
+      spokenOffsetRef.current = safeOffset;
 
       const langMap: Record<string, string> = {
         English: 'en-US',
@@ -147,12 +159,24 @@ export function useReadAloud(chapterKey: string | null, title: string, content: 
       }
 
       utterance.onend = () => {
-        utteranceRef.current = null;
-        setStatus('idle');
+        if (utteranceRef.current === utterance) {
+          utteranceRef.current = null;
+          spokenOffsetRef.current = 0;
+          setStatus('idle');
+        }
       };
-      utterance.onerror = () => {
+      utterance.onerror = (event) => {
+        if (utteranceRef.current !== utterance) return;
         utteranceRef.current = null;
         setStatus('idle');
+        if (event.error !== 'canceled' && event.error !== 'interrupted') {
+          console.warn('Read aloud failed:', event.error);
+        }
+      };
+      utterance.onboundary = (event) => {
+        if (utteranceRef.current === utterance && event.name !== 'sentence') {
+          spokenOffsetRef.current = safeOffset + event.charIndex;
+        }
       };
 
       utteranceRef.current = utterance;
@@ -168,21 +192,25 @@ export function useReadAloud(chapterKey: string | null, title: string, content: 
       window.speechSynthesis.pause();
       setStatus('paused');
     } else if (status === 'paused') {
-      window.speechSynthesis.resume();
-      setStatus('playing');
+      // Native resume is unreliable in several browsers. Recreate from the
+      // last boundary instead of relying on the paused speech engine state.
+      utteranceRef.current = null;
+      window.speechSynthesis.cancel();
+      startSpeaking(rate, spokenOffsetRef.current);
     } else {
       startSpeaking(rate);
     }
   }, [rate, startSpeaking, status, supported]);
 
-  const cycleRate = useCallback(() => {
-    const idx = SPEECH_RATES.indexOf(rate as (typeof SPEECH_RATES)[number]);
-    const nextRate = SPEECH_RATES[(idx + 1) % SPEECH_RATES.length];
+  const setReadingRate = useCallback((nextRate: number) => {
+    if (!SPEECH_RATES.includes(nextRate as (typeof SPEECH_RATES)[number])) return;
     setRate(nextRate);
-    if (status === 'playing') {
-      startSpeaking(nextRate);
+    if (status === 'playing' || status === 'paused') {
+      // Web Speech utterances do not reliably allow changing rate in place.
+      // Recreate the utterance so the selected rate is applied.
+      startSpeaking(nextRate, spokenOffsetRef.current);
     }
-  }, [rate, startSpeaking, status]);
+  }, [startSpeaking, status]);
 
   return {
     supported,
@@ -190,6 +218,6 @@ export function useReadAloud(chapterKey: string | null, title: string, content: 
     rate,
     togglePlayPause,
     stop,
-    cycleRate,
+    setReadingRate,
   };
 }

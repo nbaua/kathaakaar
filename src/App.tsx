@@ -1573,7 +1573,7 @@ export default function App() {
                 readAloudRate={readAloud.rate}
                 onToggleReadAloud={readAloud.togglePlayPause}
                 onStopReadAloud={readAloud.stop}
-                onCycleRate={readAloud.cycleRate}
+                onChangeRate={readAloud.setReadingRate}
                 canPrev={Boolean(prevChapter)}
                 canNext={Boolean(nextChapter)}
                 onFirstChapter={() => {
