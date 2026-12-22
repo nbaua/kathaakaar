@@ -103,11 +103,19 @@ export function ChapterSidebar({
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
           {isReader ? (
             <>
-              <span>{story.chapters.length} chapters</span>
-              <span aria-hidden="true">·</span>
               <span>~{estTotalMinutes} min read</span>
               <span aria-hidden="true">·</span>
-              <span className="capitalize">{story.accessTier}</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  story.accessTier === 'premium'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    : story.accessTier === 'freemium'
+                      ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {story.accessTier}
+              </span>
             </>
           ) : (
             <>
@@ -119,9 +127,19 @@ export function ChapterSidebar({
               )}
               <span>{story.targetAudience}</span>
               <span aria-hidden="true">·</span>
-              <span className="capitalize">{story.accessTier}</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  story.accessTier === 'premium'
+                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                    : story.accessTier === 'freemium'
+                      ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {story.accessTier}
+              </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{story.totalWords.toLocaleString()} w</span>
+              <span className="tabular-nums">Words: {story.totalWords.toLocaleString()}</span>
             </>
           )}
         </div>
@@ -227,32 +245,28 @@ export function ChapterSidebar({
                     onClick={() => onSelectChapter(chapter.id)}
                     className="flex min-w-0 flex-1 items-start gap-2.5 px-3 py-2.5 text-left"
                   >
-                    <span
-                      className={`mt-0.5 font-mono text-[11px] tabular-nums ${
-                        isActive ? 'text-teal-800 dark:text-teal-400' : 'text-slate-400 dark:text-slate-500'
-                      }`}
-                    >
-                      {String(chapter.chapterOrder).padStart(2, '0')}
-                    </span>
+                    <div className="flex w-5 shrink-0 flex-col items-center">
+                      <span
+                        className={`font-mono text-[11px] tabular-nums ${
+                          isActive ? 'text-teal-800 dark:text-teal-400' : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
+                        {String(chapter.chapterOrder).padStart(2, '0')}
+                      </span>
+                      {chapter.isLocked && (
+                        <Lock
+                          className="mt-1 h-3 w-3 text-slate-400 dark:text-slate-500"
+                          aria-label="Sign in required"
+                        />
+                      )}
+                    </div>
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <p className="truncate text-sm font-medium leading-snug">{chapter.title}</p>
-                        {chapter.isLocked && (
-                          <Lock
-                            className="h-3 w-3 shrink-0 text-slate-400 dark:text-slate-500"
-                            aria-label="Sign in required"
-                          />
-                        )}
-                      </div>
+                      <p className="truncate text-sm font-medium leading-snug">{chapter.title}</p>
                       <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
                         {chapter.isLocked ? (
-                          'Sign in to read'
+                          <>Sign in to read · Words: {chapter.wordCount.toLocaleString()}</>
                         ) : (
-                          <>
-                            {kindLabel(chapter.kind)}
-                            <span className="mx-1.5" aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">{chapter.wordCount} w</span>
-                          </>
+                          <>Words: {chapter.wordCount.toLocaleString()}</>
                         )}
                       </p>
                     </div>
