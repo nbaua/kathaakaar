@@ -3,10 +3,13 @@ import {
   ArrowDown,
   ArrowUp,
   Check,
+  Crown,
   GitMerge,
+  Heart,
   Lock,
   Plus,
   Search,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { AuthorTooltip } from './AuthorTooltip';
@@ -105,13 +108,35 @@ export function ChapterSidebar({
             <>
               <span>~{estTotalMinutes} min read</span>
               <span aria-hidden="true">·</span>
+              {story.accessTier === 'freemium' ? (
+                          <Star
+                            fill="#CCFAF0"
+                            stroke="#297d78"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        ) : story.accessTier === 'premium' ? (
+                          <Crown
+                            fill="#FFF2C7"
+                            stroke="#996515"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Heart
+                            fill="#FFB6C1"
+                            stroke="#F400A1"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        )}
               <span
                 className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
                   story.accessTier === 'premium'
                     ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                     : story.accessTier === 'freemium'
                       ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
-                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                      : 'bg-pink-100 text-pink-600 dark:bg-slate-800 dark:text-slate-300'
                 }`}
               >
                 {story.accessTier}
@@ -263,6 +288,17 @@ export function ChapterSidebar({
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium leading-snug">{chapter.title}</p>
                       <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        {chapter.isPublished === false ? (
+                          <>
+                            <span className="font-medium text-amber-700 dark:text-amber-400">Draft</span>
+                            <span className="mx-1.5" aria-hidden="true">·</span>
+                          </>
+                        ) : chapter.hasUnpublishedDraft ? (
+                          <>
+                            <span className="font-medium text-amber-700 dark:text-amber-400">Draft edits</span>
+                            <span className="mx-1.5" aria-hidden="true">·</span>
+                          </>
+                        ) : null}
                         {chapter.isLocked ? (
                           <>Sign in to read · Words: {chapter.wordCount.toLocaleString()}</>
                         ) : (

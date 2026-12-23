@@ -6,12 +6,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  Crown,
   Eye,
+  Heart,
   Lock,
   Plus,
   RotateCcw,
   Search,
   Shuffle,
+  Star,
   ThumbsDown,
   ThumbsUp,
   Trash2,
@@ -677,18 +680,37 @@ export function LibraryView({
                       {story.genre && <span aria-hidden="true">·</span>}
                       <span>{story.language}</span>
                       <span aria-hidden="true">·</span>
-                      <span
-                        className={`inline-flex items-center gap-1 font-medium capitalize ${
+                       {story.accessTier === 'freemium' ? (
+                          <Star
+                            fill="#CCFAF0"
+                            stroke="#297d78"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        ) : story.accessTier === 'premium' && !isAuthenticated ? (
+                          <Crown
+                            fill="#FFF2C7"
+                            stroke="#996515"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <Heart
+                            fill="#FFB6C1"
+                            stroke="#F400A1"
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
                           story.accessTier === 'premium'
-                            ? 'text-amber-700 dark:text-amber-400'
+                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                             : story.accessTier === 'freemium'
-                            ? 'text-teal-800 dark:text-teal-400'
-                            : 'text-slate-600 dark:text-slate-300'
+                            ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                            : 'bg-pink-100 text-pink-600 dark:bg-slate-800 dark:text-slate-300'
                         }`}
                       >
-                        {!isAuthenticated && story.accessTier !== 'free' && (
-                          <Lock className="h-3 w-3" aria-hidden="true" />
-                        )}
                         {story.accessTier}
                       </span>
                     </div>

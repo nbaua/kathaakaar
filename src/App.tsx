@@ -1102,6 +1102,7 @@ export default function App() {
         title: `Untitled Chapter ${activeStory.chapters.length + 1}`,
         content: '',
         kind: 'chapter',
+        isPublished: false,
       });
       await refreshActiveStory(activeStory.id, chapter.id);
       setView('editor');

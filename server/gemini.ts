@@ -433,7 +433,7 @@ export async function generateStoryContent(params: {
     model,
     systemInstruction,
     input: userInput,
-    timeoutMs: 65_000,
+    timeoutMs: 110_000,
     maxRetries: 2,
     openRouterApiKey,
     jsonSchema: {

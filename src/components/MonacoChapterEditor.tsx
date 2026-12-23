@@ -95,9 +95,14 @@ export function MonacoChapterEditor({
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const saveTimerRef = useRef<number | null>(null);
 
-  const [title, setTitle] = useState(chapter.title);
-  const [content, setContent] = useState(chapter.content);
+  const [title, setTitle] = useState(chapter.draftTitle ?? chapter.title);
+  const [content, setContent] = useState(chapter.draftContent ?? chapter.content);
+  const [isPublished, setIsPublished] = useState<boolean>(chapter.isPublished !== false);
+  const [hasUnpublishedDraft, setHasUnpublishedDraft] = useState<boolean>(
+    Boolean(chapter.hasUnpublishedDraft)
+  );
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'dirty'>('saved');
+  const [savingAction, setSavingAction] = useState<'draft' | 'publish' | 'discard' | null>(null);
   const [selectionInfo, setSelectionInfo] = useState<SelectionSnapshot | null>(null);
   const [splitHint, setSplitHint] = useState<string | null>(null);
 
@@ -119,9 +124,12 @@ export function MonacoChapterEditor({
 
   // Sync when active chapter changes
   useEffect(() => {
-    setTitle(chapter.title);
-    setContent(chapter.content);
+    setTitle(chapter.draftTitle ?? chapter.title);
+    setContent(chapter.draftContent ?? chapter.content);
+    setIsPublished(chapter.isPublished !== false);
+    setHasUnpublishedDraft(Boolean(chapter.hasUnpublishedDraft));
     setSaveState('saved');
+    setSavingAction(null);
     setPending(null);
     setUndoStack([]);
     setToolError(null);
@@ -132,35 +140,93 @@ export function MonacoChapterEditor({
     }
   }, [chapter.id]);
 
-  // Also sync if chapter content or title changed externally (e.g., outline rename, merge, or restore)
+  // Also sync if chapter content, draft, title, or publish state changed externally
   useEffect(() => {
-    if (saveState === 'saved' && chapter.content !== content) {
-      setContent(chapter.content);
+    const incomingTitle = chapter.draftTitle ?? chapter.title;
+    const incomingContent = chapter.draftContent ?? chapter.content;
+    if (saveState === 'saved' && incomingContent !== content) {
+      setContent(incomingContent);
     }
-    if (saveState === 'saved' && chapter.title !== title) {
-      setTitle(chapter.title);
+    if (saveState === 'saved' && incomingTitle !== title) {
+      setTitle(incomingTitle);
     }
-  }, [chapter.updatedAt, chapter.title]);
+    const nextPub = chapter.isPublished !== false;
+    if (saveState === 'saved' && nextPub !== isPublished) {
+      setIsPublished(nextPub);
+    }
+    const nextHasDraft = Boolean(chapter.hasUnpublishedDraft);
+    if (saveState === 'saved' && nextHasDraft !== hasUnpublishedDraft) {
+      setHasUnpublishedDraft(nextHasDraft);
+    }
+  }, [
+    chapter.updatedAt,
+    chapter.draftUpdatedAt,
+    chapter.title,
+    chapter.draftTitle,
+    chapter.isPublished,
+    chapter.hasUnpublishedDraft,
+  ]);
 
   const persistChapter = useCallback(
-    async (nextTitle: string, nextContent: string, saveRevisionNote?: string) => {
+    async (
+      nextTitle: string,
+      nextContent: string,
+      saveRevisionNote?: string,
+      options?: { isPublished?: boolean; saveAsDraft?: boolean }
+    ) => {
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const action: 'draft' | 'publish' = options?.isPublished === true ? 'publish' : 'draft';
+      setSavingAction(action);
       setSaveState('saving');
       try {
         const { chapter: updated } = await api.updateChapter(chapter.id, {
-          title: nextTitle.trim() || chapter.title,
+          title: nextTitle.trim() || (chapter.draftTitle ?? chapter.title),
           content: nextContent,
+          isPublished: options?.isPublished,
+          saveAsDraft: options?.isPublished === true ? undefined : options?.saveAsDraft ?? true,
           saveRevisionNote,
         });
+        setIsPublished(updated.isPublished !== false);
+        setHasUnpublishedDraft(Boolean(updated.hasUnpublishedDraft));
         onChapterUpdated(updated);
         setSaveState('saved');
       } catch (err) {
         setSaveState('dirty');
         const message = err instanceof Error ? err.message : 'Failed to save chapter.';
         setToolError({ message, code: err instanceof ApiError ? err.code : undefined, retryable: false });
+      } finally {
+        setSavingAction(null);
       }
     },
-    [chapter.id, chapter.title, onChapterUpdated]
+    [chapter.id, chapter.title, chapter.draftTitle, onChapterUpdated]
   );
+
+  const handleDiscardDraft = useCallback(async () => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    setSavingAction('discard');
+    setSaveState('saving');
+    try {
+      const { chapter: updated } = await api.updateChapter(chapter.id, { discardDraft: true });
+      setTitle(updated.title);
+      setContent(updated.content);
+      setIsPublished(updated.isPublished !== false);
+      setHasUnpublishedDraft(false);
+      onChapterUpdated(updated);
+      setSaveState('saved');
+    } catch (err) {
+      setSaveState('dirty');
+      const message = err instanceof Error ? err.message : 'Could not discard draft edits.';
+      setToolError({ message, code: err instanceof ApiError ? err.code : undefined, retryable: false });
+    } finally {
+      setSavingAction(null);
+    }
+  }, [chapter.id, onChapterUpdated]);
 
   const scheduleAutosave = useCallback(
     (nextTitle: string, nextContent: string) => {
@@ -169,7 +235,7 @@ export function MonacoChapterEditor({
         window.clearTimeout(saveTimerRef.current);
       }
       saveTimerRef.current = window.setTimeout(() => {
-        void persistChapter(nextTitle, nextContent);
+        void persistChapter(nextTitle, nextContent, undefined, { saveAsDraft: true });
       }, 900);
     },
     [persistChapter]
@@ -195,11 +261,11 @@ export function MonacoChapterEditor({
       editor.executeEdits('svg-insert', [{ range, text: block, forceMoveMarkers: true }]);
       const nextVal = editor.getValue();
       setContent(nextVal);
-      void persistChapter(title, nextVal, 'Inserted SVG illustration plate');
+      void persistChapter(title, nextVal, 'Inserted SVG illustration plate', { saveAsDraft: true });
     } else {
       const nextVal = `${content}${block}`;
       setContent(nextVal);
-      void persistChapter(title, nextVal, 'Inserted SVG illustration plate');
+      void persistChapter(title, nextVal, 'Inserted SVG illustration plate', { saveAsDraft: true });
     }
     onSvgInserted();
   }, [insertSvgRequest]);
@@ -357,7 +423,8 @@ export function MonacoChapterEditor({
     await persistChapter(
       title,
       nextContent,
-      pending.mode === 'expander' ? 'Before paragraph expansion' : 'Before paragraph generation'
+      pending.mode === 'expander' ? 'Before paragraph expansion' : 'Before paragraph generation',
+      { saveAsDraft: true }
     );
   };
 
@@ -366,7 +433,9 @@ export function MonacoChapterEditor({
     const [latest, ...rest] = undoStack;
     setUndoStack(rest);
     setContent(latest.beforeContent);
-    await persistChapter(title, latest.beforeContent, `Undid ${latest.label.toLowerCase()}`);
+    await persistChapter(title, latest.beforeContent, `Undid ${latest.label.toLowerCase()}`, {
+      saveAsDraft: true,
+    });
   };
 
   const toggleRevisions = async () => {
@@ -390,8 +459,10 @@ export function MonacoChapterEditor({
     try {
       const { chapter: restored } = await api.restoreRevision(chapter.id, revisionId);
       setUndoStack((prev) => [{ beforeContent: content, label: 'Revision restore' }, ...prev.slice(0, 14)]);
-      setTitle(restored.title);
-      setContent(restored.content);
+      setTitle(restored.draftTitle ?? restored.title);
+      setContent(restored.draftContent ?? restored.content);
+      setIsPublished(restored.isPublished !== false);
+      setHasUnpublishedDraft(Boolean(restored.hasUnpublishedDraft));
       onChapterUpdated(restored);
       setSaveState('saved');
       setShowRevisions(false);
@@ -434,8 +505,8 @@ export function MonacoChapterEditor({
           {
             element: '#editor-title-save',
             popover: {
-              title: 'Chapter title and save status',
-              description: 'Edit the chapter title here. The word count and save state update as autosave runs; Save creates a manual checkpoint.',
+              title: 'Chapter title, draft & publish',
+              description: 'All edits autosave into a private draft buffer. Readers keep seeing the earlier published version until you click Publish.',
             },
           },
           {
@@ -519,19 +590,69 @@ export function MonacoChapterEditor({
           />
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <span
+            className={`font-medium ${
+              isPublished
+                ? 'text-teal-700 dark:text-teal-400'
+                : 'text-amber-700 dark:text-amber-400'
+            }`}
+          >
+            {isPublished ? 'Published' : 'Draft'}
+          </span>
+          <span aria-hidden="true">·</span>
           <span className="font-mono tabular-nums">{wordTotal.toLocaleString()} words</span>
           <span aria-hidden="true">·</span>
-          <span>
-            {saveState === 'saving' ? 'Saving…' : saveState === 'dirty' ? 'Unsaved edits' : 'Saved'}
+          <span
+            className={
+              saveState === 'saved' && hasUnpublishedDraft && isPublished
+                ? 'font-medium text-amber-700 dark:text-amber-400'
+                : ''
+            }
+          >
+            {saveState === 'saving'
+              ? savingAction === 'publish'
+                ? 'Publishing…'
+                : savingAction === 'discard'
+                ? 'Discarding…'
+                : 'Saving draft…'
+              : saveState === 'dirty'
+              ? 'Unsaved edits'
+              : hasUnpublishedDraft
+              ? 'Draft saved'
+              : isPublished
+              ? 'Published'
+              : 'Draft saved'}
           </span>
+          {isPublished && hasUnpublishedDraft && (
+            <button
+              type="button"
+              disabled={saveState === 'saving'}
+              onClick={() => void handleDiscardDraft()}
+              title="Revert editor back to the last published version"
+              className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 whitespace-nowrap dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-300 dark:hover:bg-amber-900/50"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Discard draft
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => void persistChapter(title, content, 'Manual checkpoint')}
-            className="ml-1 inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            disabled={saveState === 'saving'}
+            onClick={() => void persistChapter(title, content, 'Saved draft', { saveAsDraft: true })}
+            className="ml-1 inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             <Save className="h-3.5 w-3.5" />
-            Save
+            Save Draft
+          </button>
+          <button
+            type="button"
+            disabled={saveState === 'saving'}
+            onClick={() => void persistChapter(title, content, 'Published chapter', { isPublished: true })}
+            className="inline-flex items-center gap-1 rounded bg-teal-800 px-2.5 py-1 text-xs font-medium text-white hover:bg-teal-900 disabled:opacity-50 whitespace-nowrap dark:bg-teal-600 dark:hover:bg-teal-500"
+          >
+            <Check className="h-3.5 w-3.5" />
+            Publish
           </button>
           <button
             type="button"

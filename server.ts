@@ -20,6 +20,7 @@ import {
   deleteStory,
   disconnectOpenRouter,
   disconnectGemini,
+  findExistingChapterForOutlineItem,
   getAccountSummary,
   getChapterById,
   getOpenRouterSettingsRow,
@@ -441,12 +442,16 @@ const createChapterSchema = z.object({
   title: z.string().trim().min(1).max(200),
   content: z.string().max(250_000).default(''),
   kind: chapterKindEnum.default('chapter'),
+  isPublished: z.boolean().optional(),
 });
 
 const updateChapterSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   content: z.string().max(250_000).optional(),
   kind: chapterKindEnum.optional(),
+  isPublished: z.boolean().optional(),
+  saveAsDraft: z.boolean().optional(),
+  discardDraft: z.boolean().optional(),
   saveRevisionNote: z.string().max(200).optional(),
 });
 
@@ -541,6 +546,8 @@ const outlineItemUpdateSchema = outlineItemCreateSchema.partial();
 const draftOutlineSchema = z.object({
   language: z.string().trim().min(1).max(60).default('English'),
   model: z.string().trim().min(1).max(80).default('gemini-helium'),
+  mode: z.enum(['create', 'replace', 'append']).optional(),
+  targetChapterId: z.string().trim().min(1).optional(),
 });
 
 const openRouterConnectSchema = z.object({
@@ -1277,20 +1284,37 @@ async function startServer(): Promise<void> {
       }
 
       const user = getAuthUserFromReq(req);
-      const freeCount = getFreeChapterCount(story.accessTier, story.chapters.length);
+      const canManage = Boolean(
+        user &&
+          (user.role === 'admin' ||
+            (user.role === 'writer' && Boolean(story.ownerId) && story.ownerId === user.id))
+      );
+      const visibleChapters = canManage
+        ? story.chapters
+        : story.chapters.filter((ch) => ch.isPublished !== false);
+      const freeCount = getFreeChapterCount(story.accessTier, visibleChapters.length);
+      const totalWords = visibleChapters.reduce((sum, ch) => sum + ch.wordCount, 0);
 
-      // Server-side paywall enforcement: never leak locked chapter prose to signed-out readers
-      const chapters = story.chapters.map((chapter, index) => {
+      const chapters = visibleChapters.map((chapter, index) => {
+        const sanitized = canManage
+          ? chapter
+          : {
+              ...chapter,
+              draftTitle: null,
+              draftContent: null,
+              draftUpdatedAt: null,
+              hasUnpublishedDraft: false,
+            };
         const isLocked = !user && index >= freeCount;
         if (isLocked) {
           return {
-            ...chapter,
+            ...sanitized,
             content: '',
             isLocked: true,
           };
         }
         return {
-          ...chapter,
+          ...sanitized,
           isLocked: false,
         };
       });
@@ -1298,6 +1322,8 @@ async function startServer(): Promise<void> {
       res.json({
         story: {
           ...story,
+          chapterCount: visibleChapters.length,
+          totalWords,
           freeChapterCount: freeCount,
           chapters,
         },
@@ -1359,7 +1385,13 @@ async function startServer(): Promise<void> {
       const story = ensureCanManageStory(req, res, req.params.id);
       if (!story) return;
       const parsed = createChapterSchema.parse(req.body);
-      const chapter = createChapter(req.params.id, parsed.title, parsed.content, parsed.kind);
+      const chapter = createChapter(
+        req.params.id,
+        parsed.title,
+        parsed.content,
+        parsed.kind,
+        parsed.isPublished ?? true
+      );
       res.status(201).json({ chapter });
     } catch (err) {
       handleRouteError(res, err);
@@ -1877,11 +1909,30 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Guard against re-drafting an already committed outline item
-      if (syncedItem.draftedChapterId && getChapterById(syncedItem.draftedChapterId)) {
+      const existingMatch = findExistingChapterForOutlineItem(syncedItem.id);
+
+      // If no explicit overwrite/append/create choice was made and content already exists,
+      // return 409 BEFORE calling the AI so the user can choose how to handle it safely.
+      if (!parsed.mode && existingMatch) {
         res.status(409).json({
-          error: 'This outline chapter has already been drafted.',
-          code: 'ALREADY_DRAFTED',
+          error: `Chapter "${existingMatch.title}" already has ${existingMatch.wordCount.toLocaleString()} words. Choose whether to replace it, append to the end, or create a separate chapter.`,
+          code: 'EXISTING_CONTENT',
+          retryable: false,
+          existingChapter: existingMatch,
+        });
+        return;
+      }
+
+      const mode = parsed.mode ?? 'create';
+      const resolvedTargetId =
+        mode === 'replace' || mode === 'append'
+          ? parsed.targetChapterId ?? existingMatch?.id ?? syncedItem.draftedChapterId ?? undefined
+          : undefined;
+
+      if ((mode === 'replace' || mode === 'append') && (!resolvedTargetId || !getChapterById(resolvedTargetId))) {
+        res.status(404).json({
+          error: 'Target chapter was not found in this story.',
+          code: 'TARGET_CHAPTER_MISSING',
           retryable: false,
         });
         return;
@@ -1908,7 +1959,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      // Single atomic SQLite transaction: inserts chapter, links outline item,
+      // Single atomic SQLite transaction: inserts/replaces/appends chapter, links outline item,
       // and aligns chapter order. If anything fails, neither table is modified.
       let committed: { chapter: NonNullable<ReturnType<typeof getChapterById>>; outline: ReturnType<typeof listOutline> };
       try {
@@ -1916,7 +1967,13 @@ async function startServer(): Promise<void> {
           syncedItem.id,
           syncedItem.title || generated.suggestedTitle,
           generated.content,
-          'chapter'
+          'chapter',
+          {
+            mode,
+            targetChapterId: resolvedTargetId,
+            isPublished: mode === 'create' ? false : undefined,
+            allowDuplicate: parsed.mode === 'create',
+          }
         );
       } catch (commitErr) {
         const msg = commitErr instanceof Error ? commitErr.message : '';
@@ -1924,6 +1981,14 @@ async function startServer(): Promise<void> {
           res.status(409).json({
             error: 'This outline item was removed while drafting. Nothing was added to your chapters.',
             code: 'OUTLINE_CONFLICT',
+            retryable: false,
+          });
+          return;
+        }
+        if (msg === 'TARGET_CHAPTER_MISSING') {
+          res.status(404).json({
+            error: 'Target chapter was removed while drafting. Nothing was modified.',
+            code: 'TARGET_CHAPTER_MISSING',
             retryable: false,
           });
           return;
@@ -1940,10 +2005,11 @@ async function startServer(): Promise<void> {
       }
 
       const refreshedStory = getStoryDetail(story.id);
-      res.status(201).json({
+      res.status(mode === 'create' ? 201 : 200).json({
         chapter: committed.chapter,
         story: refreshedStory,
         outline: committed.outline,
+        mode,
       });
     } catch (err) {
       console.error(`Outline draft failed for item ${req.params.itemId}:`, err);

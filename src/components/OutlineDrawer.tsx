@@ -46,7 +46,12 @@ const normalizeTitleForMatch = (title: string): string =>
   title.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
 
 const buildChaptersSignature = (chapters: Chapter[]): string =>
-  chapters.map((c) => `${c.id}:${c.chapterOrder}:${c.title}:${c.kind}:${c.wordCount}`).join('|');
+  chapters
+    .map(
+      (c) =>
+        `${c.id}:${c.chapterOrder}:${c.title}:${c.kind}:${c.wordCount}:${c.isPublished !== false ? 1 : 0}:${c.hasUnpublishedDraft ? 1 : 0}`
+    )
+    .join('|');
 
 const getDraftNavigationPreference = (storyId: string): DraftNavigationChoice | null => {
   try {
@@ -92,6 +97,10 @@ export function OutlineDrawer({
   const [rememberDraftNavigation, setRememberDraftNavigation] = useState(true);
   const [completedDraftId, setCompletedDraftId] = useState<string | null>(null);
   const [draftFailureHistory, setDraftFailureHistory] = useState<DraftFailureHistoryEntry[]>([]);
+  const [pendingExistingConflict, setPendingExistingConflict] = useState<{
+    item: OutlineItem;
+    chapter: { id: string; title: string; chapterOrder: number; wordCount: number };
+  } | null>(null);
 
   const chaptersSignature = buildChaptersSignature(story.chapters);
   const claimedChapterIds = new Set(
@@ -306,12 +315,21 @@ export function OutlineDrawer({
     void runGenerateOutline();
   };
 
-  const handleDraft = async (item: OutlineItem) => {
+  const runDraft = async (
+    item: OutlineItem,
+    options?: { mode?: 'create' | 'replace' | 'append'; targetChapterId?: string }
+  ) => {
     if (draftingId !== null) return;
+    setPendingExistingConflict(null);
     setError(null);
     setDraftingId(item.id);
     try {
-      const res = await api.draftOutlineChapter(item.id, { language, model: aiModel });
+      const res = await api.draftOutlineChapter(item.id, {
+        language,
+        model: aiModel,
+        mode: options?.mode,
+        targetChapterId: options?.targetChapterId,
+      });
       setItems(res.outline);
       setCompletedDraftId(item.id);
       window.setTimeout(() => setCompletedDraftId((current) => current === item.id ? null : current), 3500);
@@ -322,6 +340,15 @@ export function OutlineDrawer({
         setPendingDraftNavigation({ chapter: res.chapter, story: res.story });
       }
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'EXISTING_CONTENT') {
+        const details = err.details as
+          | { existingChapter?: { id: string; title: string; chapterOrder: number; wordCount: number } }
+          | undefined;
+        if (details?.existingChapter) {
+          setPendingExistingConflict({ item, chapter: details.existingChapter });
+          return;
+        }
+      }
       recordDraftFailure(item, err);
       setError({
         message: err instanceof Error ? err.message : 'Failed to draft chapter from outline.',
@@ -333,6 +360,24 @@ export function OutlineDrawer({
     } finally {
       setDraftingId(null);
     }
+  };
+
+  const handleDraft = (item: OutlineItem) => {
+    if (draftingId !== null) return;
+    const matched = resolveLinkedChapter(item);
+    if (matched && (matched.wordCount > 0 || (matched.content && matched.content.trim().length > 0))) {
+      setPendingExistingConflict({
+        item,
+        chapter: {
+          id: matched.id,
+          title: matched.title,
+          chapterOrder: matched.chapterOrder,
+          wordCount: matched.wordCount,
+        },
+      });
+      return;
+    }
+    void runDraft(item);
   };
 
   const startEdit = (item: OutlineItem) => {
@@ -444,6 +489,91 @@ export function OutlineDrawer({
 
   return (
     <>
+      {pendingExistingConflict && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="existing-content-title"
+        >
+          <div className="w-full max-w-md overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-[#12171E]">
+            <div className="border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+              <h2
+                id="existing-content-title"
+                className="font-display text-lg font-semibold text-slate-900 dark:text-slate-50"
+              >
+                Existing chapter content found
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                Ch {String(pendingExistingConflict.chapter.chapterOrder).padStart(2, '0')} “{pendingExistingConflict.chapter.title}” already has{' '}
+                <span className="font-mono font-medium">
+                  {pendingExistingConflict.chapter.wordCount.toLocaleString()} words
+                </span>
+                . Choose how to proceed. A revision backup is automatically saved before replacing or appending.
+              </p>
+            </div>
+            <div className="space-y-2 p-5">
+              <button
+                type="button"
+                onClick={() =>
+                  void runDraft(pendingExistingConflict.item, {
+                    mode: 'append',
+                    targetChapterId: pendingExistingConflict.chapter.id,
+                  })
+                }
+                className="w-full rounded-lg border border-teal-700/40 bg-teal-50 px-4 py-2.5 text-left hover:bg-teal-100 dark:border-teal-500/40 dark:bg-teal-950/30 dark:hover:bg-teal-950/50"
+              >
+                <span className="block text-sm font-semibold text-teal-900 dark:text-teal-200">
+                  Append (merge) at end
+                </span>
+                <span className="mt-0.5 block text-xs text-teal-800/80 dark:text-teal-300/80">
+                  Keep existing prose and add the new draft below a divider
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void runDraft(pendingExistingConflict.item, {
+                    mode: 'replace',
+                    targetChapterId: pendingExistingConflict.chapter.id,
+                  })
+                }
+                className="w-full rounded-lg border border-amber-500/50 bg-amber-50/70 px-4 py-2.5 text-left hover:bg-amber-100/80 dark:border-amber-500/40 dark:bg-amber-950/30 dark:hover:bg-amber-950/50"
+              >
+                <span className="block text-sm font-semibold text-amber-950 dark:text-amber-200">
+                  Overwrite / replace content
+                </span>
+                <span className="mt-0.5 block text-xs text-amber-900/80 dark:text-amber-300/80">
+                  Replace this chapter’s text with the newly generated draft
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void runDraft(pendingExistingConflict.item, { mode: 'create' })
+                }
+                className="w-full rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-left hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:hover:bg-slate-800"
+              >
+                <span className="block text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Create a separate new chapter
+                </span>
+                <span className="mt-0.5 block text-xs text-slate-500 dark:text-slate-400">
+                  Leave the existing chapter untouched and add a new draft
+                </span>
+              </button>
+              <div className="flex justify-end pt-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingExistingConflict(null)}
+                  className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
       {pendingDraftNavigation && (
         <div
           className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
@@ -768,10 +898,34 @@ export function OutlineDrawer({
                             </span>
                             <span aria-hidden="true">·</span>
                             <span>{item.arcStage}</span>
-                            {isDrafted && (
+                            {isDrafted ? (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="text-teal-800 dark:text-teal-400">Drafted</span>
+                                <span
+                                  className={
+                                    linkedChapter?.isPublished === false || item.chapterIsPublished === false
+                                      ? 'font-medium text-amber-700 dark:text-amber-400'
+                                      : 'font-medium text-teal-800 dark:text-teal-400'
+                                  }
+                                >
+                                  {linkedChapter?.isPublished === false || item.chapterIsPublished === false
+                                    ? 'Draft'
+                                    : 'Published'}
+                                </span>
+                                {!(linkedChapter?.isPublished === false || item.chapterIsPublished === false) &&
+                                  (linkedChapter?.hasUnpublishedDraft || item.chapterHasUnpublishedDraft) && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="font-medium text-amber-700 dark:text-amber-400">
+                                        Draft edits
+                                      </span>
+                                    </>
+                                  )}
+                              </>
+                            ) : (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Planned</span>
                               </>
                             )}
                           </div>
@@ -828,22 +982,33 @@ export function OutlineDrawer({
 
                       <div className="mt-3 flex items-center justify-end gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800">
                         {isDrafted && linkedChapter ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onJumpToChapter(linkedChapter.id);
-                              onClose();
-                            }}
-                            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <BookOpen className="h-3.5 w-3.5" />
-                            Preview Chapter
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              disabled={draftingId !== null}
+                              onClick={() => handleDraft(item)}
+                              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${draftingId === item.id ? 'animate-spin' : ''}`} />
+                              Rewrite / Append
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onJumpToChapter(linkedChapter.id);
+                                onClose();
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                              <BookOpen className="h-3.5 w-3.5" />
+                              Preview Chapter
+                            </button>
+                          </>
                         ) : (
                           <button
                             type="button"
                             disabled={draftingId !== null}
-                            onClick={() => void handleDraft(item)}
+                            onClick={() => handleDraft(item)}
                             className="inline-flex items-center gap-1.5 rounded bg-teal-800 px-3 py-1 text-xs font-medium text-white hover:bg-teal-900 disabled:opacity-50 dark:bg-teal-600 dark:hover:bg-teal-500"
                           >
                             {draftingId === item.id && <Loader2 className="h-3 w-3 animate-spin" />}

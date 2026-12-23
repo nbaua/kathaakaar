@@ -96,9 +96,11 @@ export function EditorHelpGuide({
               <p><strong>Chapter number:</strong> informational position of the chapter in the story.</p>
               <p><strong>Chapter title:</strong> edit directly; autosave uses the existing title if the field is emptied.</p>
               <p><strong>Word count:</strong> updates from the full editor content.</p>
-              <p><strong>Save state:</strong> Saving…, Unsaved edits, or Saved.</p>
-              <p><strong>Save:</strong> persists immediately and creates a manual checkpoint/revision.</p>
-              <p><strong>History:</strong> opens saved revisions, snapshot details, restore, and undo.</p>
+              <p><strong>Save state:</strong> Saving draft…, Publishing…, Unsaved edits, Draft saved, or Published.</p>
+              <p><strong>Autosave &amp; Save Draft:</strong> save edits into a chapter-wise draft buffer. For published chapters, readers continue seeing the earlier published version until you click Publish.</p>
+              <p><strong>Discard draft:</strong> reverts pending draft edits back to the last published version.</p>
+              <p><strong>Publish:</strong> promotes the draft edits live for readers and records a revision snapshot.</p>
+              <p><strong>History:</strong> opens saved revisions, snapshot details, restore (into draft), and undo.</p>
             </section>
           )}
           {activeTab === 2 && (

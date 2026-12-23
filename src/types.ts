@@ -139,6 +139,11 @@ export interface Chapter {
   content: string;
   kind: ChapterKind;
   wordCount: number;
+  isPublished?: boolean;
+  draftTitle?: string | null;
+  draftContent?: string | null;
+  draftUpdatedAt?: string | null;
+  hasUnpublishedDraft?: boolean;
   isLocked?: boolean;
   viewCount?: number;
   likeCount?: number;
@@ -180,6 +185,8 @@ export interface OutlineItem {
   arcStage: string;
   summary: string;
   draftedChapterId: string | null;
+  chapterIsPublished?: boolean | null;
+  chapterHasUnpublishedDraft?: boolean | null;
   createdAt: string;
   updatedAt: string;
 }

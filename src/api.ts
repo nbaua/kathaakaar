@@ -30,13 +30,21 @@ export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly retryable: boolean;
+  public readonly details?: unknown;
 
-  constructor(message: string, status: number, code: string, retryable = false) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    retryable = false,
+    details?: unknown
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
     this.retryable = retryable;
+    this.details = details;
   }
 }
 
@@ -68,7 +76,8 @@ async function request<T>(
         payload?.error || `Request failed with status ${response.status}.`,
         response.status,
         payload?.code || 'HTTP_ERROR',
-        Boolean(payload?.retryable ?? response.status >= 500)
+        Boolean(payload?.retryable ?? response.status >= 500),
+        payload
       );
     }
 
@@ -153,7 +162,10 @@ export const api = {
       method: 'DELETE',
     }),
 
-  createChapter: (storyId: string, payload: { title: string; content: string; kind?: ChapterKind }) =>
+  createChapter: (
+    storyId: string,
+    payload: { title: string; content: string; kind?: ChapterKind; isPublished?: boolean }
+  ) =>
     request<{ chapter: Chapter }>(`/api/stories/${encodeURIComponent(storyId)}/chapters`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -161,7 +173,15 @@ export const api = {
 
   updateChapter: (
     chapterId: string,
-    payload: { title?: string; content?: string; kind?: ChapterKind; saveRevisionNote?: string }
+    payload: {
+      title?: string;
+      content?: string;
+      kind?: ChapterKind;
+      isPublished?: boolean;
+      saveAsDraft?: boolean;
+      discardDraft?: boolean;
+      saveRevisionNote?: string;
+    }
   ) =>
     request<{ chapter: Chapter }>(`/api/chapters/${encodeURIComponent(chapterId)}`, {
       method: 'PATCH',
@@ -397,15 +417,25 @@ export const api = {
 
   draftOutlineChapter: (
     itemId: string,
-    payload: { language: string; model: string }
+    payload: {
+      language: string;
+      model: string;
+      mode?: 'create' | 'replace' | 'append';
+      targetChapterId?: string;
+    }
   ) =>
-    request<{ chapter: Chapter; story: StoryDetail; outline: OutlineItem[] }>(
+    request<{
+      chapter: Chapter;
+      story: StoryDetail;
+      outline: OutlineItem[];
+      mode?: 'create' | 'replace' | 'append';
+    }>(
       `/api/ai/outline/${encodeURIComponent(itemId)}/draft`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
-      75_000
+      120_000
     ),
 
   getOpenRouterConfig: () =>

@@ -88,6 +88,10 @@ db.exec(`
     content TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'chapter',
     word_count INTEGER NOT NULL DEFAULT 0,
+    is_published INTEGER NOT NULL DEFAULT 1,
+    draft_title TEXT,
+    draft_content TEXT,
+    draft_updated_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
@@ -292,6 +296,23 @@ if (!userColumns.some((c) => c.name === 'bio')) {
   db.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT '';");
 }
 
+// Ensure is_published column exists on chapters (existing chapters remain published)
+const chapterColumns = db
+  .prepare('PRAGMA table_info(chapters)')
+  .all() as unknown as Array<{ name: string }>;
+if (!chapterColumns.some((c) => c.name === 'is_published')) {
+  db.exec('ALTER TABLE chapters ADD COLUMN is_published INTEGER NOT NULL DEFAULT 1;');
+}
+if (!chapterColumns.some((c) => c.name === 'draft_title')) {
+  db.exec('ALTER TABLE chapters ADD COLUMN draft_title TEXT;');
+}
+if (!chapterColumns.some((c) => c.name === 'draft_content')) {
+  db.exec('ALTER TABLE chapters ADD COLUMN draft_content TEXT;');
+}
+if (!chapterColumns.some((c) => c.name === 'draft_updated_at')) {
+  db.exec('ALTER TABLE chapters ADD COLUMN draft_updated_at TEXT;');
+}
+
 // Populate starter stories with genre/author metadata if still blank
 db.prepare(`
   UPDATE stories
@@ -352,6 +373,10 @@ interface ChapterRow {
   content: string;
   kind: string;
   word_count: number;
+  is_published?: number;
+  draft_title?: string | null;
+  draft_content?: string | null;
+  draft_updated_at?: string | null;
   view_count?: number;
   like_count?: number;
   dislike_count?: number;
@@ -437,6 +462,9 @@ function mapStory(row: StoryRow): Story {
 }
 
 function mapChapter(row: ChapterRow): Chapter {
+  const draftTitle = row.draft_title ?? null;
+  const draftContent = row.draft_content ?? null;
+  const draftUpdatedAt = row.draft_updated_at ?? null;
   return {
     id: row.id,
     storyId: row.story_id,
@@ -445,6 +473,11 @@ function mapChapter(row: ChapterRow): Chapter {
     content: row.content,
     kind: row.kind as ChapterKind,
     wordCount: row.word_count,
+    isPublished: row.is_published === undefined ? true : Number(row.is_published) !== 0,
+    draftTitle,
+    draftContent,
+    draftUpdatedAt,
+    hasUnpublishedDraft: draftTitle !== null || draftContent !== null,
     viewCount: Number(row.view_count ?? 0),
     likeCount: Number(row.like_count ?? 0),
     dislikeCount: Number(row.dislike_count ?? 0),
@@ -819,7 +852,8 @@ export function createChapter(
   storyId: string,
   title: string,
   content: string,
-  kind: ChapterKind = 'chapter'
+  kind: ChapterKind = 'chapter',
+  isPublished = true
 ): Chapter | null {
   return runInTransaction(() => {
     const storyExists = db.prepare('SELECT id FROM stories WHERE id = ?').get(storyId);
@@ -836,9 +870,9 @@ export function createChapter(
     const words = countWords(content);
 
     db.prepare(`
-      INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, storyId, order, resolvedTitle, content, kind, words, ts, ts);
+      INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, is_published, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, storyId, order, resolvedTitle, content, kind, words, isPublished ? 1 : 0, ts, ts);
 
     const arcStage =
       kind === 'plot_twist'
@@ -900,40 +934,31 @@ export function recordRevision(chapterId: string, title: string, content: string
 
 export function updateChapter(
   chapterId: string,
-  patch: { title?: string; content?: string; kind?: ChapterKind; saveRevisionNote?: string }
+  patch: {
+    title?: string;
+    content?: string;
+    kind?: ChapterKind;
+    isPublished?: boolean;
+    saveAsDraft?: boolean;
+    discardDraft?: boolean;
+    saveRevisionNote?: string;
+  }
 ): Chapter | null {
   return runInTransaction(() => {
     const current = db.prepare('SELECT * FROM chapters WHERE id = ?').get(chapterId) as unknown as ChapterRow | undefined;
     if (!current) return null;
 
-    if (patch.saveRevisionNote && (patch.content !== undefined && patch.content !== current.content)) {
-      recordRevision(chapterId, current.title, current.content, patch.saveRevisionNote);
-    }
-
-    const nextTitle = (patch.title ?? current.title).trim() || current.title;
-    const nextContent = patch.content ?? current.content;
+    const currentPublished = current.is_published === undefined ? true : Number(current.is_published) !== 0;
+    const currentDraftTitle = current.draft_title ?? null;
+    const currentDraftContent = current.draft_content ?? null;
+    const hasCurrentDraft = currentDraftTitle !== null || currentDraftContent !== null;
+    const effectiveTitle = currentDraftTitle ?? current.title;
+    const effectiveContent = currentDraftContent ?? current.content;
     const nextKind = patch.kind ?? (current.kind as ChapterKind);
-    const words = countWords(nextContent);
     const ts = nowIso();
 
-    db.prepare(`
-      UPDATE chapters SET
-        title = ?,
-        content = ?,
-        kind = ?,
-        word_count = ?,
-        updated_at = ?
-      WHERE id = ?
-    `).run(nextTitle, nextContent, nextKind, words, ts, chapterId);
-
-    // Keep linked outline title (and default stage if kind changed) strictly in sync
-    if (nextTitle !== current.title) {
-      db.prepare(`
-        UPDATE story_outlines SET title = ?, updated_at = ?
-        WHERE drafted_chapter_id = ? AND story_id = ?
-      `).run(nextTitle, ts, chapterId, current.story_id);
-    }
-    if (nextKind !== current.kind) {
+    const syncKindToOutline = () => {
+      if (nextKind === current.kind) return;
       const nextDefaultStage =
         nextKind === 'plot_twist'
           ? 'Plot Twist'
@@ -945,8 +970,134 @@ export function updateChapter(
         WHERE drafted_chapter_id = ? AND story_id = ?
           AND arc_stage IN ('Drafted', 'Plot Twist', 'Character Arc')
       `).run(nextDefaultStage, ts, chapterId, current.story_id);
+    };
+
+    if (patch.discardDraft) {
+      db.prepare(`
+        UPDATE chapters SET
+          draft_title = NULL,
+          draft_content = NULL,
+          draft_updated_at = NULL,
+          updated_at = ?
+        WHERE id = ?
+      `).run(ts, chapterId);
+      touchStory(current.story_id);
+      return getChapterById(chapterId);
     }
 
+    // Saving edits as draft on an ALREADY-published chapter preserves the live published version
+    if (patch.saveAsDraft && currentPublished && patch.isPublished !== true) {
+      const nextDraftTitle = (patch.title ?? effectiveTitle).trim() || current.title;
+      const nextDraftContent = patch.content ?? effectiveContent;
+
+      if (
+        patch.saveRevisionNote &&
+        (nextDraftContent !== effectiveContent || nextDraftTitle !== effectiveTitle)
+      ) {
+        recordRevision(chapterId, effectiveTitle, effectiveContent, patch.saveRevisionNote);
+      }
+
+      const matchesLive = nextDraftTitle === current.title && nextDraftContent === current.content;
+      db.prepare(`
+        UPDATE chapters SET
+          kind = ?,
+          draft_title = ?,
+          draft_content = ?,
+          draft_updated_at = ?,
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        nextKind,
+        matchesLive ? null : nextDraftTitle,
+        matchesLive ? null : nextDraftContent,
+        matchesLive ? null : ts,
+        ts,
+        chapterId
+      );
+
+      syncKindToOutline();
+      touchStory(current.story_id);
+      syncOutlineWithChapters(current.story_id, { orderSource: 'chapters' });
+      return getChapterById(chapterId);
+    }
+
+    // Publishing promotes draft buffer to live and clears draft columns
+    if (patch.isPublished === true) {
+      const nextTitle = (patch.title ?? effectiveTitle).trim() || current.title;
+      const nextContent = patch.content ?? effectiveContent;
+
+      if (
+        patch.saveRevisionNote &&
+        (nextContent !== current.content ||
+          nextTitle !== current.title ||
+          !currentPublished ||
+          hasCurrentDraft)
+      ) {
+        recordRevision(chapterId, current.title, current.content, patch.saveRevisionNote);
+      }
+
+      const words = countWords(nextContent);
+      db.prepare(`
+        UPDATE chapters SET
+          title = ?,
+          content = ?,
+          kind = ?,
+          word_count = ?,
+          is_published = 1,
+          draft_title = NULL,
+          draft_content = NULL,
+          draft_updated_at = NULL,
+          updated_at = ?
+        WHERE id = ?
+      `).run(nextTitle, nextContent, nextKind, words, ts, chapterId);
+
+      if (nextTitle !== current.title) {
+        db.prepare(`
+          UPDATE story_outlines SET title = ?, updated_at = ?
+          WHERE drafted_chapter_id = ? AND story_id = ?
+        `).run(nextTitle, ts, chapterId, current.story_id);
+      }
+      syncKindToOutline();
+      touchStory(current.story_id);
+      syncOutlineWithChapters(current.story_id, { orderSource: 'chapters' });
+      return getChapterById(chapterId);
+    }
+
+    // Unpublished chapter (or explicit unpublish/direct update)
+    const nextPublished = patch.isPublished ?? currentPublished;
+    if (
+      patch.saveRevisionNote &&
+      ((patch.content !== undefined && patch.content !== current.content) ||
+        nextPublished !== currentPublished)
+    ) {
+      recordRevision(chapterId, current.title, current.content, patch.saveRevisionNote);
+    }
+
+    const nextTitle = (patch.title ?? effectiveTitle).trim() || current.title;
+    const nextContent = patch.content ?? effectiveContent;
+    const words = countWords(nextContent);
+
+    db.prepare(`
+      UPDATE chapters SET
+        title = ?,
+        content = ?,
+        kind = ?,
+        word_count = ?,
+        is_published = ?,
+        draft_title = NULL,
+        draft_content = NULL,
+        draft_updated_at = NULL,
+        updated_at = ?
+      WHERE id = ?
+    `).run(nextTitle, nextContent, nextKind, words, nextPublished ? 1 : 0, ts, chapterId);
+
+    if (nextTitle !== current.title) {
+      db.prepare(`
+        UPDATE story_outlines SET title = ?, updated_at = ?
+        WHERE drafted_chapter_id = ? AND story_id = ?
+      `).run(nextTitle, ts, chapterId, current.story_id);
+    }
+    syncKindToOutline();
     touchStory(current.story_id);
     syncOutlineWithChapters(current.story_id, { orderSource: 'chapters' });
     return getChapterById(chapterId);
@@ -1175,8 +1326,10 @@ export function restoreChapterRevision(chapterId: string, revisionId: string): C
 
   if (!current || !rev) return null;
 
-  recordRevision(chapterId, current.title, current.content, 'Before restoring revision');
-  return updateChapter(chapterId, { title: rev.title, content: rev.content });
+  const backupTitle = current.draft_title ?? current.title;
+  const backupContent = current.draft_content ?? current.content;
+  recordRevision(chapterId, backupTitle, backupContent, 'Before restoring revision');
+  return updateChapter(chapterId, { title: rev.title, content: rev.content, saveAsDraft: true });
 }
 
 export function listPrompts(limit = 25): SavedPrompt[] {
@@ -1235,6 +1388,8 @@ interface OutlineRow {
   arc_stage: string;
   summary: string;
   drafted_chapter_id: string | null;
+  chapter_is_published?: number | null;
+  chapter_has_draft?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -1248,6 +1403,14 @@ function mapOutline(row: OutlineRow): OutlineItem {
     arcStage: row.arc_stage,
     summary: row.summary,
     draftedChapterId: row.drafted_chapter_id,
+    chapterIsPublished:
+      row.chapter_is_published === undefined || row.chapter_is_published === null
+        ? null
+        : Number(row.chapter_is_published) !== 0,
+    chapterHasUnpublishedDraft:
+      row.chapter_has_draft === undefined || row.chapter_has_draft === null
+        ? null
+        : Number(row.chapter_has_draft) !== 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1256,9 +1419,14 @@ function mapOutline(row: OutlineRow): OutlineItem {
 export function listOutline(storyId: string): OutlineItem[] {
   syncOutlineWithChapters(storyId, { orderSource: 'chapters' });
   const rows = db.prepare(`
-    SELECT * FROM story_outlines
-    WHERE story_id = ?
-    ORDER BY chapter_order ASC, created_at ASC
+    SELECT
+      so.*,
+      c.is_published AS chapter_is_published,
+      (c.draft_title IS NOT NULL OR c.draft_content IS NOT NULL) AS chapter_has_draft
+    FROM story_outlines so
+    LEFT JOIN chapters c ON c.id = so.drafted_chapter_id
+    WHERE so.story_id = ?
+    ORDER BY so.chapter_order ASC, so.created_at ASC
   `).all(storyId) as unknown as OutlineRow[];
   return rows.map(mapOutline);
 }
@@ -1460,9 +1628,17 @@ export function syncOutlineWithChapters(
 }
 
 export function getOutlineItem(itemId: string): OutlineItem | null {
-  const row = db.prepare('SELECT * FROM story_outlines WHERE id = ?').get(itemId) as unknown as
-    | OutlineRow
-    | undefined;
+  const row = db
+    .prepare(`
+      SELECT
+        so.*,
+        c.is_published AS chapter_is_published,
+        (c.draft_title IS NOT NULL OR c.draft_content IS NOT NULL) AS chapter_has_draft
+      FROM story_outlines so
+      LEFT JOIN chapters c ON c.id = so.drafted_chapter_id
+      WHERE so.id = ?
+    `)
+    .get(itemId) as unknown as OutlineRow | undefined;
   return row ? mapOutline(row) : null;
 }
 
@@ -1629,17 +1805,71 @@ export function updateOutlineItem(
   });
 }
 
+export function findExistingChapterForOutlineItem(
+  itemId: string
+): { id: string; title: string; chapterOrder: number; wordCount: number; isPublished: boolean } | null {
+  const item = db
+    .prepare('SELECT * FROM story_outlines WHERE id = ?')
+    .get(itemId) as unknown as OutlineRow | undefined;
+  if (!item) return null;
+
+  const hasContent = (row: ChapterRow) => {
+    const effective = row.draft_content ?? row.content;
+    return row.word_count > 0 || effective.trim().length > 0;
+  };
+
+  const toSummary = (row: ChapterRow) => {
+    const effectiveContent = row.draft_content ?? row.content;
+    return {
+      id: row.id,
+      title: row.draft_title ?? row.title,
+      chapterOrder: row.chapter_order,
+      wordCount: Math.max(row.word_count, countWords(effectiveContent)),
+      isPublished: row.is_published === undefined ? true : Number(row.is_published) !== 0,
+    };
+  };
+
+  if (item.drafted_chapter_id) {
+    const linked = db
+      .prepare('SELECT * FROM chapters WHERE id = ? AND story_id = ?')
+      .get(item.drafted_chapter_id, item.story_id) as unknown as ChapterRow | undefined;
+    if (linked && hasContent(linked)) {
+      return toSummary(linked);
+    }
+  }
+
+  const normalized = normalizeTitleForMatch(item.title);
+  if (!normalized) return null;
+  const candidates = db
+    .prepare('SELECT * FROM chapters WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC')
+    .all(item.story_id) as unknown as ChapterRow[];
+  const match = candidates.find(
+    (ch) =>
+      hasContent(ch) &&
+      (normalizeTitleForMatch(ch.title) === normalized ||
+        (ch.draft_title ? normalizeTitleForMatch(ch.draft_title) === normalized : false))
+  );
+  return match ? toSummary(match) : null;
+}
+
 /**
- * Atomically inserts a newly generated chapter AND links it to its outline item
- * in a single transaction so a failed commit or concurrent deletion can never
- * leave an orphaned chapter or out-of-sync outline entry.
+ * Atomically inserts a newly generated chapter OR updates/appends an existing chapter
+ * AND links it to its outline item in a single transaction so neither table can ever
+ * fall out of sync.
  */
 export function commitOutlineDraft(
   itemId: string,
   title: string,
   content: string,
-  kind: ChapterKind = 'chapter'
+  kind: ChapterKind = 'chapter',
+  options: {
+    mode?: 'create' | 'replace' | 'append';
+    targetChapterId?: string;
+    isPublished?: boolean;
+    allowDuplicate?: boolean;
+  } = {}
 ): { chapter: Chapter; outline: OutlineItem[] } {
+  const mode = options.mode ?? 'create';
   return runInTransaction(() => {
     const item = db
       .prepare('SELECT * FROM story_outlines WHERE id = ?')
@@ -1647,7 +1877,90 @@ export function commitOutlineDraft(
     if (!item) {
       throw new Error('OUTLINE_ITEM_MISSING');
     }
-    if (item.drafted_chapter_id) {
+
+    const ts = nowIso();
+    const resolvedTitle = title.trim() || item.title.trim() || `Chapter ${item.chapter_order}`;
+
+    if (mode === 'replace' || mode === 'append') {
+      const targetId = options.targetChapterId ?? item.drafted_chapter_id;
+      const target = targetId
+        ? (db
+            .prepare('SELECT * FROM chapters WHERE id = ? AND story_id = ?')
+            .get(targetId, item.story_id) as unknown as ChapterRow | undefined)
+        : undefined;
+      if (!target) {
+        throw new Error('TARGET_CHAPTER_MISSING');
+      }
+
+      const effectiveTitle = target.draft_title ?? target.title;
+      const effectiveContent = target.draft_content ?? target.content;
+      const targetPublished = target.is_published === undefined ? true : Number(target.is_published) !== 0;
+
+      recordRevision(
+        target.id,
+        effectiveTitle,
+        effectiveContent,
+        mode === 'replace'
+          ? `Before replacing from outline "${resolvedTitle}"`
+          : `Before appending from outline "${resolvedTitle}"`
+      );
+
+      const nextContent =
+        mode === 'replace'
+          ? content
+          : effectiveContent.trim()
+          ? `${effectiveContent.trimEnd()}\n\n---\n\n### ${resolvedTitle}\n\n${content.trimStart()}`
+          : content;
+      const nextWords = countWords(nextContent);
+
+      // For already-published chapters, place outline replace/append edits into the draft buffer
+      // so readers keep seeing the published version until the author clicks Publish.
+      if (targetPublished && options.isPublished !== true) {
+        const matchesLive = effectiveTitle === target.title && nextContent === target.content;
+        db.prepare(`
+          UPDATE chapters
+          SET draft_title = ?, draft_content = ?, draft_updated_at = ?, updated_at = ?
+          WHERE id = ? AND story_id = ?
+        `).run(
+          matchesLive ? null : effectiveTitle,
+          matchesLive ? null : nextContent,
+          matchesLive ? null : ts,
+          ts,
+          target.id,
+          item.story_id
+        );
+      } else {
+        const nextPublished = options.isPublished ?? targetPublished;
+        db.prepare(`
+          UPDATE chapters
+          SET content = ?, word_count = ?, is_published = ?, draft_title = NULL, draft_content = NULL, draft_updated_at = NULL, updated_at = ?
+          WHERE id = ? AND story_id = ?
+        `).run(nextContent, nextWords, nextPublished ? 1 : 0, ts, target.id, item.story_id);
+      }
+
+      // Link outline row to this chapter if it was not already linked elsewhere
+      const claimedElsewhere = db
+        .prepare('SELECT id FROM story_outlines WHERE story_id = ? AND drafted_chapter_id = ? AND id != ?')
+        .get(item.story_id, target.id, item.id);
+      if (!claimedElsewhere) {
+        db.prepare(`
+          UPDATE story_outlines
+          SET drafted_chapter_id = ?, updated_at = ?
+          WHERE id = ?
+        `).run(target.id, ts, item.id);
+      }
+
+      syncOutlineWithChapters(item.story_id, { orderSource: 'chapters' });
+      touchStory(item.story_id);
+      const updated = getChapterById(target.id);
+      if (!updated) throw new Error('CHAPTER_COMMIT_FAILED');
+      return {
+        chapter: updated,
+        outline: listOutline(item.story_id),
+      };
+    }
+
+    if (item.drafted_chapter_id && !options.allowDuplicate) {
       const existing = db
         .prepare('SELECT id FROM chapters WHERE id = ? AND story_id = ?')
         .get(item.drafted_chapter_id, item.story_id);
@@ -1656,10 +1969,9 @@ export function commitOutlineDraft(
       }
     }
 
-    const ts = nowIso();
     const chapterId = `ch_${crypto.randomUUID().slice(0, 12)}`;
-    const resolvedTitle = title.trim() || item.title.trim() || `Chapter ${item.chapter_order}`;
     const words = countWords(content);
+    const isPublished = options.isPublished ?? false;
 
     // Place the chapter at the outline slot's relative order among drafted chapters
     const maxOrderRow = db
@@ -1668,15 +1980,17 @@ export function commitOutlineDraft(
     const appendOrder = Number(maxOrderRow.max_order) + 1;
 
     db.prepare(`
-      INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(chapterId, item.story_id, appendOrder, resolvedTitle, content, kind, words, ts, ts);
+      INSERT INTO chapters (id, story_id, chapter_order, title, content, kind, word_count, is_published, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(chapterId, item.story_id, appendOrder, resolvedTitle, content, kind, words, isPublished ? 1 : 0, ts, ts);
 
-    db.prepare(`
-      UPDATE story_outlines
-      SET drafted_chapter_id = ?, title = ?, updated_at = ?
-      WHERE id = ?
-    `).run(chapterId, resolvedTitle, ts, item.id);
+    if (!item.drafted_chapter_id) {
+      db.prepare(`
+        UPDATE story_outlines
+        SET drafted_chapter_id = ?, title = ?, updated_at = ?
+        WHERE id = ?
+      `).run(chapterId, resolvedTitle, ts, item.id);
+    }
 
     // Reorder chapters so the newly drafted chapter lands at its outline position
     syncOutlineWithChapters(item.story_id, { orderSource: 'outline' });
