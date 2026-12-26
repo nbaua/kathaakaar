@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -11,15 +12,25 @@ import {
   Search,
   Star,
   Trash2,
+  Unlock,
 } from 'lucide-react';
 import { AuthorTooltip } from './AuthorTooltip';
 import { ReactionBar } from './ReactionBar';
-import type { Chapter, ReactionType, Story, StoryDetail } from '../types';
+import {
+  getEffectiveFreeChapterIds,
+  getFreemiumSequenceWarning,
+  getMinFreeChapterCount,
+} from '../types';
+import type { Chapter, ReactionType, Story, StoryDetail, StoryStatus } from '../types';
 
 interface ChapterSidebarProps {
   story: StoryDetail;
   stories: Story[];
   mode?: 'reader' | 'editor';
+  isAdmin?: boolean;
+  onSetStoryStatus?: (nextStatus: StoryStatus) => void;
+  onToggleChapterFree?: (chapterId: string, nextIsFree: boolean) => void;
+  togglingFreeChapterId?: string | null;
   activeChapterId: string | null;
   readChapterIds?: string[];
   isStoryManuallyRead?: boolean;
@@ -45,6 +56,10 @@ export function ChapterSidebar({
   story,
   stories,
   mode = 'editor',
+  isAdmin = false,
+  onSetStoryStatus,
+  onToggleChapterFree,
+  togglingFreeChapterId = null,
   activeChapterId,
   readChapterIds = [],
   isStoryManuallyRead = false,
@@ -84,6 +99,33 @@ export function ChapterSidebar({
         kindLabel(ch.kind).toLowerCase().includes(q)
     );
   }, [story.chapters, chapterQuery]);
+
+  const showFreemiumControls =
+    !isReader && story.accessTier === 'freemium' && story.chapters.length > 0;
+  const publishedChapters = useMemo(
+    () => story.chapters.filter((ch) => ch.isPublished !== false),
+    [story.chapters]
+  );
+  const scopedFreemiumChapters =
+    publishedChapters.length > 0 ? publishedChapters : story.chapters;
+  const solePublishedChapterId =
+    publishedChapters.length === 1
+      ? publishedChapters[0].id
+      : story.chapters.length === 1
+      ? story.chapters[0].id
+      : null;
+  const effectiveFreeIds = useMemo(
+    () => getEffectiveFreeChapterIds(story.chapters),
+    [story.chapters]
+  );
+  const scopedFreeCount = scopedFreemiumChapters.filter((ch) =>
+    effectiveFreeIds.has(ch.id)
+  ).length;
+  const minFreeCount = getMinFreeChapterCount(scopedFreemiumChapters.length);
+  const freemiumSequenceWarning = showFreemiumControls
+    ? getFreemiumSequenceWarning(scopedFreemiumChapters, effectiveFreeIds)
+    : null;
+  const freemiumControlsLocked = !isAdmin && story.status === 'inactive';
 
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-slate-200 bg-white lg:w-72 lg:border-b-0 lg:border-r dark:border-slate-800 dark:bg-[#0F141A]">
@@ -165,9 +207,62 @@ export function ChapterSidebar({
               </span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">Words: {story.totalWords.toLocaleString()}</span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  story.status === 'published'
+                    ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
+                    : story.status === 'inactive'
+                    ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                }`}
+              >
+                {story.status}
+              </span>
             </>
           )}
         </div>
+
+        {!isReader && onSetStoryStatus && (story.status !== 'inactive' || isAdmin) && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+            {story.status === 'draft' && (
+              <button
+                type="button"
+                onClick={() => onSetStoryStatus('published')}
+                className="text-[11px] font-medium text-teal-800 hover:underline dark:text-teal-400"
+              >
+                Publish story
+              </button>
+            )}
+            {story.status === 'published' && (
+              <button
+                type="button"
+                onClick={() => onSetStoryStatus('draft')}
+                className="text-[11px] font-medium text-amber-700 hover:underline dark:text-amber-400"
+              >
+                Unpublish (Draft)
+              </button>
+            )}
+            {isAdmin && story.status === 'published' && (
+              <button
+                type="button"
+                onClick={() => onSetStoryStatus('inactive')}
+                className="text-[11px] font-medium text-rose-700 hover:underline dark:text-rose-400"
+              >
+                Make inactive
+              </button>
+            )}
+            {isAdmin && story.status === 'inactive' && (
+              <button
+                type="button"
+                onClick={() => onSetStoryStatus('published')}
+                className="text-[11px] font-medium text-teal-800 hover:underline dark:text-teal-400"
+              >
+                Reactivate &amp; publish
+              </button>
+            )}
+          </div>
+        )}
 
         {isReader && onReactToStory && (
           <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
@@ -222,6 +317,31 @@ export function ChapterSidebar({
           </button>
         )}
       </div>
+
+      {showFreemiumControls && (
+        <div className="mx-3 mb-2 space-y-1.5 rounded-md border border-teal-200/80 bg-teal-50/50 px-2.5 py-2 text-[11px] dark:border-teal-800/60 dark:bg-teal-950/25">
+          <div className="flex items-center justify-between gap-2 text-teal-900 dark:text-teal-200">
+            <span className="font-medium">
+              {scopedFreeCount}/{scopedFreemiumChapters.length}{' '}
+              {publishedChapters.length > 0 ? 'published ' : ''}free
+            </span>
+            <span className="font-mono text-[10px] tabular-nums text-teal-800/80 dark:text-teal-300/80">
+              min {minFreeCount} (20%)
+            </span>
+          </div>
+          {publishedChapters.length === 1 && (
+            <p className="text-[10px] leading-snug text-teal-800/90 dark:text-teal-300/90">
+              Single published chapter stays unlocked.
+            </p>
+          )}
+          {freemiumSequenceWarning && (
+            <p className="flex items-start gap-1.5 rounded bg-amber-50 px-2 py-1 text-[10px] leading-snug text-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+              <span>Free chapters are not in sequence. You can still keep this selection.</span>
+            </p>
+          )}
+        </div>
+      )}
 
       {story.chapters.length >= 5 && (
         <div className="px-3 pb-2">
@@ -307,6 +427,43 @@ export function ChapterSidebar({
                       </p>
                     </div>
                   </button>
+
+                  {showFreemiumControls && onToggleChapterFree && (() => {
+                    const isFree = effectiveFreeIds.has(chapter.id);
+                    const isSole = chapter.id === solePublishedChapterId;
+                    const busy = togglingFreeChapterId === chapter.id;
+                    return (
+                      <button
+                        type="button"
+                        disabled={isSole || busy || freemiumControlsLocked}
+                        onClick={() => onToggleChapterFree(chapter.id, !isFree)}
+                        title={
+                          isSole
+                            ? 'Only 1 published chapter — cannot be locked'
+                            : isFree
+                            ? 'Free chapter — click to require sign-in'
+                            : 'Sign-in required — click to make free'
+                        }
+                        aria-label={
+                          isFree
+                            ? `Require sign-in for ${chapter.title}`
+                            : `Make ${chapter.title} free`
+                        }
+                        className={`mt-2 mr-2 inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-65 ${
+                          isFree
+                            ? 'bg-teal-100/80 text-teal-800 hover:bg-teal-200/70 dark:bg-teal-950/60 dark:text-teal-300 dark:hover:bg-teal-900/60'
+                            : 'bg-slate-100 text-slate-500 hover:bg-slate-200/80 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {isFree ? (
+                          <Unlock className="h-2.5 w-2.5" />
+                        ) : (
+                          <Lock className="h-2.5 w-2.5" />
+                        )}
+                        {isSole ? 'Free' : isFree ? 'Free' : 'Lock'}
+                      </button>
+                    );
+                  })()}
 
                   {isReader && !chapter.isLocked && onToggleChapterRead && (
                     <button

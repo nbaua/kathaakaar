@@ -22,6 +22,7 @@ import type {
   Story,
   StoryDetail,
   StoryLength,
+  StoryStatus,
   TargetAudience,
   WritingStyle,
 } from './types';
@@ -128,6 +129,9 @@ export interface StoryPayload {
   language: string;
   aiModel: string;
   accessTier?: AccessTier;
+  freeChapterIds?: string[];
+  resetFreeChapters?: boolean;
+  status?: StoryStatus;
   isPublished?: boolean;
 }
 
@@ -151,11 +155,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  updateStory: (id: string, payload: Partial<StoryPayload>) =>
-    request<{ story: StoryDetail }>(`/api/stories/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
+  updateStory: (id: string, payload: Partial<StoryPayload> & { publishDraftChapters?: boolean }) =>
+    request<{
+      story: StoryDetail;
+      publishedDraftChapters?: number;
+      sequenceWarning?: string | null;
+    }>(
+      `/api/stories/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   deleteStory: (id: string) =>
     request<{ deleted: boolean }>(`/api/stories/${encodeURIComponent(id)}`, {
@@ -178,20 +189,43 @@ export const api = {
       content?: string;
       kind?: ChapterKind;
       isPublished?: boolean;
+      unpublishStory?: boolean;
       saveAsDraft?: boolean;
       discardDraft?: boolean;
       saveRevisionNote?: string;
     }
   ) =>
-    request<{ chapter: Chapter }>(`/api/chapters/${encodeURIComponent(chapterId)}`, {
+    request<{
+      chapter: Chapter;
+      story?: StoryDetail | null;
+      storyMovedToDraft?: boolean;
+      freemiumAdjusted?: boolean;
+    }>(`/api/chapters/${encodeURIComponent(chapterId)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
 
-  deleteChapter: (chapterId: string) =>
-    request<{ deleted: boolean }>(`/api/chapters/${encodeURIComponent(chapterId)}`, {
-      method: 'DELETE',
-    }),
+  setChapterFree: (chapterId: string, isFree: boolean) =>
+    request<{ chapter: Chapter; story: StoryDetail; sequenceWarning: string | null }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/free`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isFree }),
+      }
+    ),
+
+  deleteChapter: (chapterId: string, unpublishStory = false) =>
+    request<{
+      deleted: boolean;
+      storyMovedToDraft?: boolean;
+      freemiumAdjusted?: boolean;
+      story?: StoryDetail | null;
+    }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}${unpublishStory ? '?unpublishStory=true' : ''}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   mergeChapter: (sourceChapterId: string, targetChapterId: string, deleteSource = true) =>
     request<{ targetChapter: Chapter; removedSourceId: string | null }>(

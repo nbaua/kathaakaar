@@ -8,6 +8,7 @@ import {
   Clock,
   Crown,
   Eye,
+  EyeOff,
   Heart,
   Lock,
   Plus,
@@ -23,13 +24,14 @@ import { AuthorTooltip } from './AuthorTooltip';
 import { CoverImage } from './CoverImage';
 import { getStoryReadProgress } from '../utils/recentReads';
 import type { ReadStateMap, RecentReadEntry } from '../utils/recentReads';
-import type { AccessTier, Story } from '../types';
+import type { AccessTier, Story, StoryStatus } from '../types';
 
 interface LibraryViewProps {
   stories: Story[];
   loading: boolean;
   canCreateStory: boolean;
   canManageStory: (story: Story) => boolean;
+  isAdmin?: boolean;
   isAuthenticated: boolean;
   recentReads?: RecentReadEntry[];
   readState?: ReadStateMap;
@@ -38,6 +40,7 @@ interface LibraryViewProps {
   onOpenStory: (storyId: string, chapterId?: string) => void;
   onCreateNew: () => void;
   onDeleteStory: (storyId: string, title: string) => void;
+  onSetStoryStatus?: (storyId: string, title: string, nextStatus: StoryStatus) => void;
 }
 
 type SortOption = 'newest' | 'unread' | 'views' | 'likes' | 'longest' | 'title';
@@ -62,6 +65,7 @@ export function LibraryView({
   loading,
   canCreateStory,
   canManageStory,
+  isAdmin = false,
   isAuthenticated,
   recentReads = [],
   readState = {},
@@ -70,30 +74,36 @@ export function LibraryView({
   onOpenStory,
   onCreateNew,
   onDeleteStory,
+  onSetStoryStatus,
 }: LibraryViewProps) {
-  // Featured random story chosen stably per session load
+  // Featured random story chosen stably per session load (prefers published stories)
   const [featuredId, setFeaturedId] = useState<string | null>(null);
+  const featuredPool = useMemo(() => {
+    const published = stories.filter((s) => s.status === 'published');
+    return published.length > 0 ? published : stories;
+  }, [stories]);
+
   useEffect(() => {
-    if (stories.length === 0) {
+    if (featuredPool.length === 0) {
       setFeaturedId(null);
       return;
     }
     setFeaturedId((prev) => {
-      if (prev && stories.some((s) => s.id === prev)) return prev;
-      const withCover = stories.filter((s) => Boolean(s.coverImage));
-      const pool = withCover.length > 0 ? withCover : stories;
+      if (prev && featuredPool.some((s) => s.id === prev)) return prev;
+      const withCover = featuredPool.filter((s) => Boolean(s.coverImage));
+      const pool = withCover.length > 0 ? withCover : featuredPool;
       return pool[Math.floor(Math.random() * pool.length)].id;
     });
-  }, [stories]);
+  }, [featuredPool]);
 
   const featuredStory = useMemo(
-    () => stories.find((s) => s.id === featuredId) ?? stories[0] ?? null,
-    [stories, featuredId]
+    () => featuredPool.find((s) => s.id === featuredId) ?? featuredPool[0] ?? null,
+    [featuredPool, featuredId]
   );
 
   const shuffleFeatured = () => {
-    if (stories.length <= 1) return;
-    const others = stories.filter((s) => s.id !== featuredStory?.id);
+    if (featuredPool.length <= 1) return;
+    const others = featuredPool.filter((s) => s.id !== featuredStory?.id);
     const next = others[Math.floor(Math.random() * others.length)];
     if (next) setFeaturedId(next.id);
   };
@@ -103,9 +113,15 @@ export function LibraryView({
   const [genreFilter, setGenreFilter] = useState('');
   const [languageFilter, setLanguageFilter] = useState('');
   const [tierFilter, setTierFilter] = useState<'' | AccessTier>('');
+  const [publicationFilter, setPublicationFilter] = useState<'' | StoryStatus>('');
   const [readFilter, setReadFilter] = useState<ReadFilterOption>('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [page, setPage] = useState(1);
+
+  const hasNonPublishedStories = useMemo(
+    () => stories.some((s) => s.status !== 'published'),
+    [stories]
+  );
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -184,6 +200,7 @@ export function LibraryView({
       if (genreFilter && s.genre !== genreFilter) return false;
       if (languageFilter && s.language !== languageFilter) return false;
       if (tierFilter && s.accessTier !== tierFilter) return false;
+      if (publicationFilter && s.status !== publicationFilter) return false;
       if (isAuthenticated && readFilter) {
         const read = getStoryReadProgress(s, readState).isRead;
         if (readFilter === 'read' && !read) return false;
@@ -228,15 +245,31 @@ export function LibraryView({
         break;
     }
     return sorted;
-  }, [isAuthenticated, stories, searchQuery, genreFilter, languageFilter, tierFilter, readFilter, readState, sortBy]);
+  }, [
+    isAuthenticated,
+    stories,
+    searchQuery,
+    genreFilter,
+    languageFilter,
+    tierFilter,
+    publicationFilter,
+    readFilter,
+    readState,
+    sortBy,
+  ]);
 
   const hasFilters = Boolean(
-    searchQuery.trim() || genreFilter || languageFilter || tierFilter || (isAuthenticated && readFilter)
+    searchQuery.trim() ||
+      genreFilter ||
+      languageFilter ||
+      tierFilter ||
+      publicationFilter ||
+      (isAuthenticated && readFilter)
   );
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, genreFilter, languageFilter, tierFilter, readFilter, sortBy]);
+  }, [searchQuery, genreFilter, languageFilter, tierFilter, publicationFilter, readFilter, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filteredStories.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -250,6 +283,7 @@ export function LibraryView({
     setGenreFilter('');
     setLanguageFilter('');
     setTierFilter('');
+    setPublicationFilter('');
     setReadFilter('');
     setSortBy('newest');
     setPage(1);
@@ -521,6 +555,20 @@ export function LibraryView({
               <option value="premium">Premium</option>
             </select>
 
+            {(canCreateStory || hasNonPublishedStories) && (
+              <select
+                value={publicationFilter}
+                onChange={(e) => setPublicationFilter(e.target.value as '' | StoryStatus)}
+                aria-label="Filter by publication status"
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="">All publication</option>
+                <option value="published">Published</option>
+                <option value="draft">Draft</option>
+                {isAdmin && <option value="inactive">Inactive</option>}
+              </select>
+            )}
+
             {isAuthenticated && (
               <select
                 value={readFilter}
@@ -632,7 +680,9 @@ export function LibraryView({
                         alt={`Cover illustration for ${story.title}`}
                         crop={story.coverCrop}
                         title={story.title}
-                        imgClassName="transition-transform duration-500 ease-out group-hover:scale-[1.05]"
+                        imgClassName={`transition-transform duration-500 ease-out group-hover:scale-[1.05] ${
+                          story.status === 'inactive' ? 'opacity-65 grayscale-[30%]' : ''
+                        }`}
                       />
                     </button>
                     {isAuthenticated && progress.readCount > 0 && !isRead && (
@@ -713,6 +763,20 @@ export function LibraryView({
                       >
                         {story.accessTier}
                       </span>
+                      {story.status !== 'published' && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                              story.status === 'inactive'
+                                ? 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                            }`}
+                          >
+                            {story.status === 'inactive' ? 'Inactive' : 'Draft'}
+                          </span>
+                        </>
+                      )}
                     </div>
 
                     <button
@@ -781,14 +845,47 @@ export function LibraryView({
                         )}
                       </span>
                       {canManageStory(story) && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteStory(story.id, story.title)}
-                          aria-label={`Delete ${story.title}`}
-                          className="rounded p-1.5 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/60 dark:hover:text-red-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-1">
+                          {isAdmin && onSetStoryStatus && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSetStoryStatus(
+                                  story.id,
+                                  story.title,
+                                  story.status === 'published' ? 'inactive' : 'published'
+                                )
+                              }
+                              title={
+                                story.status === 'published'
+                                  ? 'Make inactive (hide from readers)'
+                                  : story.status === 'inactive'
+                                  ? 'Reactivate and publish story'
+                                  : 'Publish story'
+                              }
+                              aria-label={
+                                story.status === 'published'
+                                  ? `Make ${story.title} inactive`
+                                  : `Publish ${story.title}`
+                              }
+                              className="rounded p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                            >
+                              {story.status === 'published' ? (
+                                <EyeOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Check className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+                              )}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onDeleteStory(story.id, story.title)}
+                            aria-label={`Delete ${story.title}`}
+                            className="rounded p-1.5 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-700 dark:hover:bg-red-950/60 dark:hover:text-red-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </div>
                   </div>

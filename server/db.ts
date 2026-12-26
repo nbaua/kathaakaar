@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { countWords, DEFAULT_COVER_CROP, getFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
+import { countWords, DEFAULT_COVER_CROP, getFreeChapterCount, getMinFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
 import type {
   AccessTier,
   AccountSummary,
@@ -21,6 +21,7 @@ import type {
   Story,
   StoryDetail,
   StoryLength,
+  StoryStatus,
   TargetAudience,
   UserRole,
   WritingStyle,
@@ -284,6 +285,10 @@ ensureStoryColumn('author_bio', "author_bio TEXT NOT NULL DEFAULT ''");
 ensureStoryColumn('cover_crop', "cover_crop TEXT NOT NULL DEFAULT ''");
 ensureStoryColumn('owner_id', 'owner_id TEXT');
 ensureStoryColumn('is_published', 'is_published INTEGER NOT NULL DEFAULT 1');
+ensureStoryColumn('status', "status TEXT NOT NULL DEFAULT 'published'");
+
+// Backfill status column for any pre-existing unpublished rows
+db.prepare("UPDATE stories SET status = 'draft' WHERE is_published = 0 AND status = 'published'").run();
 
 // Ensure display_name and bio columns exist on users
 const userColumns = db
@@ -311,6 +316,9 @@ if (!chapterColumns.some((c) => c.name === 'draft_content')) {
 }
 if (!chapterColumns.some((c) => c.name === 'draft_updated_at')) {
   db.exec('ALTER TABLE chapters ADD COLUMN draft_updated_at TEXT;');
+}
+if (!chapterColumns.some((c) => c.name === 'is_free')) {
+  db.exec('ALTER TABLE chapters ADD COLUMN is_free INTEGER;');
 }
 
 // Populate starter stories with genre/author metadata if still blank
@@ -340,6 +348,7 @@ interface StoryRow {
   id: string;
   owner_id?: string | null;
   is_published?: number;
+  status?: string;
   title: string;
   synopsis: string;
   cover_image: string;
@@ -358,6 +367,7 @@ interface StoryRow {
   created_at: string;
   updated_at: string;
   chapter_count?: number;
+  custom_free_count?: number | null;
   total_words?: number;
   view_count?: number;
   like_count?: number;
@@ -377,6 +387,7 @@ interface ChapterRow {
   draft_title?: string | null;
   draft_content?: string | null;
   draft_updated_at?: string | null;
+  is_free?: number | null;
   view_count?: number;
   like_count?: number;
   dislike_count?: number;
@@ -427,13 +438,21 @@ function normalizeReaction(raw?: string | null): ReactionType | null {
   return null;
 }
 
+function normalizeStoryStatus(raw?: string, isPublishedFlag?: number): StoryStatus {
+  if (raw === 'draft' || raw === 'published' || raw === 'inactive') return raw;
+  if (isPublishedFlag !== undefined && Number(isPublishedFlag) === 0) return 'draft';
+  return 'published';
+}
+
 function mapStory(row: StoryRow): Story {
   const accessTier = normalizeAccessTier(row.access_tier);
   const chapterCount = Number(row.chapter_count ?? 0);
+  const status = normalizeStoryStatus(row.status, row.is_published);
   return {
     id: row.id,
     ownerId: row.owner_id ?? null,
-    isPublished: row.is_published === undefined ? true : Number(row.is_published) !== 0,
+    status,
+    isPublished: status === 'published',
     title: row.title,
     synopsis: row.synopsis,
     coverImage: row.cover_image,
@@ -449,7 +468,14 @@ function mapStory(row: StoryRow): Story {
     language: row.language,
     aiModel: row.ai_model,
     accessTier,
-    freeChapterCount: getFreeChapterCount(accessTier, chapterCount),
+    freeChapterCount:
+      accessTier === 'freemium' && chapterCount <= 1
+        ? chapterCount
+        : accessTier === 'freemium' &&
+          row.custom_free_count !== null &&
+          row.custom_free_count !== undefined
+        ? Number(row.custom_free_count)
+        : getFreeChapterCount(accessTier, chapterCount),
     chapterCount,
     totalWords: Number(row.total_words ?? 0),
     viewCount: Number(row.view_count ?? 0),
@@ -478,6 +504,7 @@ function mapChapter(row: ChapterRow): Chapter {
     draftContent,
     draftUpdatedAt,
     hasUnpublishedDraft: draftTitle !== null || draftContent !== null,
+    isFree: row.is_free === null || row.is_free === undefined ? null : Number(row.is_free) !== 0,
     viewCount: Number(row.view_count ?? 0),
     likeCount: Number(row.like_count ?? 0),
     dislikeCount: Number(row.dislike_count ?? 0),
@@ -665,22 +692,64 @@ function touchStory(storyId: string): void {
   db.prepare('UPDATE stories SET updated_at = ? WHERE id = ?').run(nowIso(), storyId);
 }
 
-export function listStories(actorKey?: string | null): Story[] {
+export function listStories(
+  actorKey?: string | null,
+  viewer?: { id: string; role: UserRole } | null
+): Story[] {
   const safeActor = actorKey ?? '';
+  const viewerRole = viewer?.role ?? 'guest';
+  const viewerId = viewer?.id ?? '';
+
   const rows = db.prepare(`
     SELECT
       s.*,
-      COUNT(DISTINCT c.id) AS chapter_count,
-      COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0) AS total_words,
+      CASE
+        WHEN ? = 'admin' OR (? = 'writer' AND s.owner_id = ?)
+          THEN (SELECT COUNT(*) FROM chapters ch WHERE ch.story_id = s.id)
+        ELSE (SELECT COUNT(*) FROM chapters ch WHERE ch.story_id = s.id AND ch.is_published = 1)
+      END AS chapter_count,
+      CASE
+        WHEN s.access_tier = 'freemium'
+          AND EXISTS (SELECT 1 FROM chapters ch WHERE ch.story_id = s.id AND ch.is_free IS NOT NULL)
+          THEN (
+            SELECT COUNT(*) FROM chapters ch
+            WHERE ch.story_id = s.id
+              AND ch.is_free = 1
+              AND (? = 'admin' OR (? = 'writer' AND s.owner_id = ?) OR ch.is_published = 1)
+          )
+        ELSE NULL
+      END AS custom_free_count,
+      CASE
+        WHEN ? = 'admin' OR (? = 'writer' AND s.owner_id = ?)
+          THEN COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0)
+        ELSE COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id AND ch.is_published = 1), 0)
+      END AS total_words,
       (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) AS view_count,
       (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'like') AS like_count,
       (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'dislike') AS dislike_count,
       (SELECT sr.reaction FROM story_reactions sr WHERE sr.story_id = s.id AND sr.actor_key = ? LIMIT 1) AS user_reaction
     FROM stories s
-    LEFT JOIN chapters c ON c.story_id = s.id
-    GROUP BY s.id
+    WHERE (
+      ? = 'admin'
+      OR s.status = 'published'
+      OR (? = 'writer' AND s.owner_id = ?)
+    )
     ORDER BY s.updated_at DESC
-  `).all(safeActor) as unknown as StoryRow[];
+  `).all(
+    viewerRole,
+    viewerRole,
+    viewerId,
+    viewerRole,
+    viewerRole,
+    viewerId,
+    viewerRole,
+    viewerRole,
+    viewerId,
+    safeActor,
+    viewerRole,
+    viewerRole,
+    viewerId
+  ) as unknown as StoryRow[];
 
   return rows.map(mapStory);
 }
@@ -691,6 +760,12 @@ export function getStoryDetail(storyId: string, actorKey?: string | null): Story
     SELECT
       s.*,
       COUNT(DISTINCT c.id) AS chapter_count,
+      CASE
+        WHEN s.access_tier = 'freemium'
+          AND EXISTS (SELECT 1 FROM chapters ch WHERE ch.story_id = s.id AND ch.is_free IS NOT NULL)
+          THEN (SELECT COUNT(*) FROM chapters ch WHERE ch.story_id = s.id AND ch.is_free = 1)
+        ELSE NULL
+      END AS custom_free_count,
       COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0) AS total_words,
       (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) AS view_count,
       (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'like') AS like_count,
@@ -724,6 +799,7 @@ export function getStoryDetail(storyId: string, actorKey?: string | null): Story
 
 export interface CreateStoryInput {
   ownerId?: string | null;
+  status?: StoryStatus;
   isPublished?: boolean;
   title: string;
   synopsis?: string;
@@ -746,16 +822,19 @@ export function createStory(input: CreateStoryInput): StoryDetail {
   const id = `story_${crypto.randomUUID().slice(0, 12)}`;
   const ts = nowIso();
   const cropJson = JSON.stringify(normalizeCoverCrop(input.coverCrop));
-  const isPublished = input.isPublished === undefined ? 1 : input.isPublished ? 1 : 0;
+  const status: StoryStatus =
+    input.status ?? (input.isPublished === true ? 'published' : 'draft');
+  const isPublished = status === 'published' ? 1 : 0;
   db.prepare(`
     INSERT INTO stories (
-      id, owner_id, is_published, title, synopsis, cover_image, cover_crop, genre, author_name, author_bio,
+      id, owner_id, status, is_published, title, synopsis, cover_image, cover_crop, genre, author_name, author_bio,
       character_details, setting_atmosphere,
       target_audience, writing_style, story_length, language, ai_model, access_tier, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     input.ownerId ?? null,
+    status,
     isPublished,
     input.title.trim(),
     (input.synopsis ?? '').trim(),
@@ -789,13 +868,22 @@ export function updateStory(storyId: string, patch: UpdateStoryInput): StoryDeta
     patch.coverCrop !== undefined
       ? JSON.stringify(normalizeCoverCrop(patch.coverCrop))
       : current.cover_crop ?? '';
-  const nextPublished =
-    patch.isPublished !== undefined
-      ? patch.isPublished ? 1 : 0
-      : current.is_published === undefined ? 1 : Number(current.is_published);
+  const currentStatus = normalizeStoryStatus(current.status, current.is_published);
+  const nextStatus: StoryStatus =
+    patch.status !== undefined
+      ? patch.status
+      : patch.isPublished !== undefined
+      ? patch.isPublished
+        ? 'published'
+        : currentStatus === 'inactive'
+        ? 'inactive'
+        : 'draft'
+      : currentStatus;
+  const nextPublished = nextStatus === 'published' ? 1 : 0;
 
   db.prepare(`
     UPDATE stories SET
+      status = ?,
       is_published = ?,
       title = ?,
       synopsis = ?,
@@ -815,6 +903,7 @@ export function updateStory(storyId: string, patch: UpdateStoryInput): StoryDeta
       updated_at = ?
     WHERE id = ?
   `).run(
+    nextStatus,
     nextPublished,
     (patch.title ?? current.title).trim(),
     (patch.synopsis ?? current.synopsis).trim(),
@@ -836,6 +925,133 @@ export function updateStory(storyId: string, patch: UpdateStoryInput): StoryDeta
   );
 
   return getStoryDetail(storyId);
+}
+
+export function publishAllDraftChaptersForStory(storyId: string): number {
+  return runInTransaction(() => {
+    const draftRows = (db
+      .prepare('SELECT * FROM chapters WHERE story_id = ? AND is_published = 0')
+      .all(storyId) as unknown as ChapterRow[]).filter(
+      (row) => (row.draft_content ?? row.content).trim().length > 0
+    );
+    if (draftRows.length === 0) return 0;
+
+    const ts = nowIso();
+    for (const row of draftRows) {
+      const nextTitle = (row.draft_title ?? row.title).trim() || row.title;
+      const nextContent = row.draft_content ?? row.content;
+      const words = countWords(nextContent);
+      recordRevision(row.id, row.title, row.content, 'Published chapter with story');
+      db.prepare(`
+        UPDATE chapters
+        SET title = ?, content = ?, word_count = ?, is_published = 1,
+            draft_title = NULL, draft_content = NULL, draft_updated_at = NULL, updated_at = ?
+        WHERE id = ? AND story_id = ?
+      `).run(nextTitle, nextContent, words, ts, row.id, storyId);
+      if (nextTitle !== row.title) {
+        db.prepare(`
+          UPDATE story_outlines SET title = ?, updated_at = ?
+          WHERE drafted_chapter_id = ? AND story_id = ?
+        `).run(nextTitle, ts, row.id, storyId);
+      }
+    }
+    touchStory(storyId);
+    syncOutlineWithChapters(storyId, { orderSource: 'chapters' });
+    return draftRows.length;
+  });
+}
+
+export function setStoryFreeChapterIds(storyId: string, freeChapterIds: string[]): void {
+  runInTransaction(() => {
+    const rows = db
+      .prepare('SELECT id FROM chapters WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC')
+      .all(storyId) as unknown as Array<{ id: string }>;
+    if (rows.length === 0) return;
+    const allowed = new Set(freeChapterIds);
+    const updateStmt = db.prepare('UPDATE chapters SET is_free = ?, updated_at = ? WHERE id = ? AND story_id = ?');
+    const ts = nowIso();
+    for (const row of rows) {
+      updateStmt.run(allowed.has(row.id) ? 1 : 0, ts, row.id, storyId);
+    }
+    touchStory(storyId);
+  });
+}
+
+export function resetStoryFreeChapterSelection(storyId: string): void {
+  runInTransaction(() => {
+    db.prepare('UPDATE chapters SET is_free = NULL, updated_at = ? WHERE story_id = ?').run(
+      nowIso(),
+      storyId
+    );
+    touchStory(storyId);
+  });
+}
+
+export function toggleChapterFreeForFreemium(
+  storyId: string,
+  chapterId: string,
+  isFree: boolean
+): Chapter | null {
+  return runInTransaction(() => {
+    const rows = db
+      .prepare('SELECT id, is_free FROM chapters WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC')
+      .all(storyId) as unknown as Array<{ id: string; is_free: number | null }>;
+    if (rows.length === 0 || !rows.some((r) => r.id === chapterId)) return null;
+
+    const hasCustom = rows.some((r) => r.is_free !== null && r.is_free !== undefined);
+    const ts = nowIso();
+    const updateStmt = db.prepare('UPDATE chapters SET is_free = ?, updated_at = ? WHERE id = ? AND story_id = ?');
+
+    if (!hasCustom) {
+      const defaultFreeCount = getFreeChapterCount('freemium', rows.length);
+      rows.forEach((row, index) => {
+        const nextVal = row.id === chapterId ? (isFree ? 1 : 0) : index < defaultFreeCount ? 1 : 0;
+        updateStmt.run(nextVal, ts, row.id, storyId);
+      });
+    } else {
+      updateStmt.run(isFree ? 1 : 0, ts, chapterId, storyId);
+    }
+
+    touchStory(storyId);
+    return getChapterById(chapterId);
+  });
+}
+
+export function ensureFreemiumMinimumAfterChange(storyId: string): boolean {
+  return runInTransaction(() => {
+    const storyRow = db
+      .prepare('SELECT access_tier FROM stories WHERE id = ?')
+      .get(storyId) as unknown as { access_tier: string } | undefined;
+    if (!storyRow || storyRow.access_tier !== 'freemium') return false;
+
+    const rows = db
+      .prepare(
+        'SELECT id, is_published, is_free FROM chapters WHERE story_id = ? ORDER BY chapter_order ASC, created_at ASC'
+      )
+      .all(storyId) as unknown as Array<{ id: string; is_published: number; is_free: number | null }>;
+
+    if (rows.length === 0) return false;
+    const hasCustom = rows.some((r) => r.is_free !== null && r.is_free !== undefined);
+    if (!hasCustom) return false;
+
+    const published = rows.filter((r) => Number(r.is_published) !== 0);
+    const scoped = published.length > 0 ? published : rows;
+    const minFree = getMinFreeChapterCount(scoped.length);
+    let freeCount = scoped.filter((r) => r.is_free === 1).length;
+    if (freeCount >= minFree) return false;
+
+    const ts = nowIso();
+    const promoteStmt = db.prepare('UPDATE chapters SET is_free = 1, updated_at = ? WHERE id = ? AND story_id = ?');
+    for (const row of scoped) {
+      if (freeCount >= minFree) break;
+      if (row.is_free !== 1) {
+        promoteStmt.run(ts, row.id, storyId);
+        freeCount += 1;
+      }
+    }
+    touchStory(storyId);
+    return true;
+  });
 }
 
 export function deleteStory(storyId: string): boolean {
@@ -1068,13 +1284,24 @@ export function updateChapter(
     if (
       patch.saveRevisionNote &&
       ((patch.content !== undefined && patch.content !== current.content) ||
+        hasCurrentDraft ||
         nextPublished !== currentPublished)
     ) {
       recordRevision(chapterId, current.title, current.content, patch.saveRevisionNote);
+      if (hasCurrentDraft && (effectiveContent !== current.content || effectiveTitle !== current.title)) {
+        recordRevision(chapterId, effectiveTitle, effectiveContent, `${patch.saveRevisionNote} (with draft edits)`);
+      }
     }
 
-    const nextTitle = (patch.title ?? effectiveTitle).trim() || current.title;
-    const nextContent = patch.content ?? effectiveContent;
+    const nextTitle = (patch.title ?? effectiveTitle).trim() || effectiveTitle || current.title;
+    // When unpublishing, never overwrite non-empty saved content with an empty string from a stale client buffer
+    const incomingContent = patch.content;
+    const nextContent =
+      incomingContent === undefined
+        ? effectiveContent
+        : patch.isPublished === false && incomingContent.trim().length === 0 && effectiveContent.trim().length > 0
+        ? effectiveContent
+        : incomingContent;
     const words = countWords(nextContent);
 
     db.prepare(`
@@ -1173,11 +1400,16 @@ export function mergeChapterIntoTarget(
       | undefined;
     if (!source || !target || source.story_id !== target.story_id) return null;
 
+    const targetEffectiveTitle = target.draft_title ?? target.title;
+    const targetEffectiveContent = target.draft_content ?? target.content;
+    const sourceEffectiveContent = source.draft_content ?? source.content;
+    const targetPublished = target.is_published === undefined ? true : Number(target.is_published) !== 0;
+
     // Save a revision snapshot before modifying the target chapter
     recordRevision(
       target.id,
-      target.title,
-      target.content,
+      targetEffectiveTitle,
+      targetEffectiveContent,
       `Before merging "${source.title}"`
     );
 
@@ -1188,8 +1420,11 @@ export function mergeChapterIntoTarget(
         ? `\n\n---\n\n### Character Arc — ${source.title}\n\n`
         : `\n\n---\n\n### ${source.title}\n\n`;
 
-    const mergedContent = `${target.content.trimEnd()}${sectionDivider}${source.content.trimStart()}`;
-    const updatedTarget = updateChapter(target.id, { content: mergedContent });
+    const mergedContent = `${targetEffectiveContent.trimEnd()}${sectionDivider}${sourceEffectiveContent.trimStart()}`;
+    const updatedTarget = updateChapter(target.id, {
+      content: mergedContent,
+      saveAsDraft: targetPublished ? true : undefined,
+    });
     if (!updatedTarget) return null;
 
     let removedSourceId: string | null = null;
@@ -2049,15 +2284,22 @@ export function appendToChapterWithRevision(
     | undefined;
   if (!current) return null;
 
+  const effectiveTitle = current.draft_title ?? current.title;
+  const effectiveContent = current.draft_content ?? current.content;
+  const currentPublished = current.is_published === undefined ? true : Number(current.is_published) !== 0;
+
   const revId = `rev_${crypto.randomUUID().slice(0, 12)}`;
   db.prepare(`
     INSERT INTO chapter_revisions (id, chapter_id, title, content, note, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(revId, chapterId, current.title, current.content, note, nowIso());
+  `).run(revId, chapterId, effectiveTitle, effectiveContent, note, nowIso());
 
-  const sep = current.content.trim() ? '\n\n' : '';
-  const merged = `${current.content.trimEnd()}${sep}${addition.trimStart()}`;
-  const updated = updateChapter(chapterId, { content: merged });
+  const sep = effectiveContent.trim() ? '\n\n' : '';
+  const merged = `${effectiveContent.trimEnd()}${sep}${addition.trimStart()}`;
+  const updated = updateChapter(chapterId, {
+    content: merged,
+    saveAsDraft: currentPublished ? true : undefined,
+  });
   if (!updated) return null;
 
   return { chapter: updated, previousRevisionId: revId };
@@ -2964,7 +3206,7 @@ export function getAccountSummary(user: AuthUser, actorKey?: string | null): Acc
   const totalViews = stories.reduce((sum, s) => sum + (s.viewCount ?? 0), 0);
   const totalLikes = stories.reduce((sum, s) => sum + (s.likeCount ?? 0), 0);
   const totalDislikes = stories.reduce((sum, s) => sum + (s.dislikeCount ?? 0), 0);
-  const publishedCount = stories.filter((s) => s.isPublished).length;
+  const publishedCount = stories.filter((s) => s.status === 'published').length;
 
   const likedRow = db
     .prepare(`

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -19,6 +20,11 @@ import {
   DEFAULT_COVER_CROP,
   DEFAULT_STORY_CONFIG,
   GENRES,
+  getDefaultFreeChapterIds,
+  getEffectiveFreeChapterIds,
+  getFreemiumSequenceWarning,
+  getMinFreeChapterCount,
+  hasCustomFreemiumSelection,
   LANGUAGES,
   normalizeCoverCrop,
   STORY_LENGTHS,
@@ -27,11 +33,14 @@ import {
 } from '../types';
 import type {
   AccessTier,
+  Chapter,
   CoverCrop,
   CoverOption,
   OpenRouterModelOption,
   Story,
+  StoryDetail,
   StoryLength,
+  StoryStatus,
   TargetAudience,
   WritingStyle,
 } from '../types';
@@ -42,12 +51,13 @@ import { ModelSelect } from './ModelSelect';
 
 interface StorySettingsModalProps {
   mode: 'create' | 'edit';
-  initialStory?: Story | null;
+  initialStory?: Story | StoryDetail | null;
   saving: boolean;
   isAdmin: boolean;
   defaultAuthorName?: string;
   openRouterModels: OpenRouterModelOption[];
   onSave: (payload: StoryPayload) => Promise<void>;
+  onSetStoryStatus?: (nextStatus: StoryStatus) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -85,6 +95,7 @@ export function StorySettingsModal({
   defaultAuthorName,
   openRouterModels,
   onSave,
+  onSetStoryStatus,
   onClose,
 }: StorySettingsModalProps) {
   const [step, setStep] = useState(0);
@@ -111,7 +122,11 @@ export function StorySettingsModal({
   const [accessTier, setAccessTier] = useState<AccessTier>(
     initialStory?.accessTier ?? DEFAULT_STORY_CONFIG.accessTier
   );
-  const [isPublished, setIsPublished] = useState<boolean>(initialStory?.isPublished ?? true);
+  const initialStatus: StoryStatus =
+    mode === 'create'
+      ? 'draft'
+      : initialStory?.status ?? (initialStory?.isPublished === false ? 'draft' : 'published');
+  const [status, setStatus] = useState<StoryStatus>(initialStatus);
   const [authorName, setAuthorName] = useState(
     mode === 'create' ? defaultAuthorName ?? '' : initialStory?.authorName ?? ''
   );
@@ -127,7 +142,91 @@ export function StorySettingsModal({
   const builtInStripRef = useRef<HTMLDivElement | null>(null);
   const builtInPointerXRef = useRef<number | null>(null);
 
-  const accessTierLocked = mode === 'edit' && !isAdmin && Boolean(initialStory?.isPublished);
+  const storyChapters: Chapter[] =
+    initialStory && 'chapters' in initialStory && Array.isArray(initialStory.chapters)
+      ? initialStory.chapters
+      : [];
+  const publishedStoryChapters = storyChapters.filter((ch) => ch.isPublished !== false);
+  const scopedFreemiumChapters =
+    publishedStoryChapters.length > 0 ? publishedStoryChapters : storyChapters;
+  const solePublishedChapterId =
+    publishedStoryChapters.length === 1
+      ? publishedStoryChapters[0].id
+      : storyChapters.length === 1
+      ? storyChapters[0].id
+      : null;
+  const minFreeChapterCount = getMinFreeChapterCount(scopedFreemiumChapters.length);
+
+  const [selectedFreeIds, setSelectedFreeIds] = useState<Set<string>>(() =>
+    getEffectiveFreeChapterIds(storyChapters)
+  );
+  const [freeSelectionDirty, setFreeSelectionDirty] = useState(false);
+  const [resetFreeToDefault, setResetFreeToDefault] = useState(false);
+
+  const isStatusLockedForWriter = mode === 'edit' && !isAdmin && initialStatus === 'inactive';
+  const accessTierLocked =
+    mode === 'edit' && !isAdmin && (initialStatus === 'published' || initialStatus === 'inactive');
+  const freemiumPickerDisabled = isStatusLockedForWriter;
+
+  const effectiveSelectedFreeIds = new Set<string>(selectedFreeIds);
+  if (solePublishedChapterId) {
+    effectiveSelectedFreeIds.add(solePublishedChapterId);
+  }
+  const selectedScopedFreeCount = scopedFreemiumChapters.filter((ch) =>
+    effectiveSelectedFreeIds.has(ch.id)
+  ).length;
+  const freemiumBelowMinimum =
+    accessTier === 'freemium' &&
+    mode === 'edit' &&
+    scopedFreemiumChapters.length > 0 &&
+    selectedScopedFreeCount < minFreeChapterCount;
+  const freemiumSequenceWarning =
+    accessTier === 'freemium' && mode === 'edit'
+      ? getFreemiumSequenceWarning(scopedFreemiumChapters, effectiveSelectedFreeIds)
+      : null;
+  const isCustomFreemium =
+    !resetFreeToDefault && (freeSelectionDirty || hasCustomFreemiumSelection(storyChapters));
+
+  const toggleFreeChapterId = (chapterId: string) => {
+    if (freemiumPickerDisabled) return;
+    if (solePublishedChapterId && chapterId === solePublishedChapterId) return;
+    setResetFreeToDefault(false);
+    setFreeSelectionDirty(true);
+    setSelectedFreeIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(chapterId)) {
+        next.delete(chapterId);
+      } else {
+        next.add(chapterId);
+      }
+      if (solePublishedChapterId) {
+        next.add(solePublishedChapterId);
+      }
+      return next;
+    });
+  };
+
+  const applyFirstHalfFree = () => {
+    const defaults = getDefaultFreeChapterIds(storyChapters);
+    if (solePublishedChapterId) defaults.add(solePublishedChapterId);
+    setSelectedFreeIds(defaults);
+    setResetFreeToDefault(false);
+    setFreeSelectionDirty(true);
+  };
+
+  const applyAllFree = () => {
+    setSelectedFreeIds(new Set(storyChapters.map((ch) => ch.id)));
+    setResetFreeToDefault(false);
+    setFreeSelectionDirty(true);
+  };
+
+  const applyResetDefaultFree = () => {
+    const defaults = getDefaultFreeChapterIds(storyChapters);
+    if (solePublishedChapterId) defaults.add(solePublishedChapterId);
+    setSelectedFreeIds(defaults);
+    setResetFreeToDefault(true);
+    setFreeSelectionDirty(true);
+  };
 
   const [uploadingCover, setUploadingCover] = useState(false);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
@@ -339,7 +438,31 @@ export function StorySettingsModal({
       return;
     }
 
+    if (
+      accessTier === 'freemium' &&
+      mode === 'edit' &&
+      storyChapters.length > 0 &&
+      !freemiumPickerDisabled &&
+      !resetFreeToDefault &&
+      selectedScopedFreeCount < minFreeChapterCount
+    ) {
+      setStep(3);
+      setLocalError(
+        `Select at least ${minFreeChapterCount} of ${scopedFreemiumChapters.length} ${
+          publishedStoryChapters.length > 0 ? 'published ' : ''
+        }chapter${scopedFreemiumChapters.length === 1 ? '' : 's'} (20% minimum) to keep free in Freemium mode.`
+      );
+      return;
+    }
+
     setLocalError(null);
+    const shouldIncludeFreeSelection =
+      accessTier === 'freemium' &&
+      mode === 'edit' &&
+      storyChapters.length > 0 &&
+      !freemiumPickerDisabled &&
+      freeSelectionDirty;
+
     const payload: StoryPayload = {
       title: title.trim(),
       genre: genre.trim(),
@@ -352,7 +475,12 @@ export function StorySettingsModal({
       language,
       aiModel,
       ...(accessTierLocked ? {} : { accessTier }),
-      ...(isAdmin || mode === 'create' ? { isPublished } : {}),
+      ...(shouldIncludeFreeSelection
+        ? resetFreeToDefault
+          ? { resetFreeChapters: true }
+          : { freeChapterIds: Array.from(effectiveSelectedFreeIds) }
+        : {}),
+      ...(isStatusLockedForWriter ? {} : { status, isPublished: status === 'published' }),
       authorName: authorName.trim(),
       authorBio: authorBio.trim(),
       coverImage,
@@ -684,6 +812,70 @@ export function StorySettingsModal({
             {step === 3 && (
               <div className="space-y-6">
                 <div className="space-y-2.5">
+                  <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          Publication Status
+                          {isStatusLockedForWriter && (
+                            <Lock className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
+                          )}
+                        </h3>
+                        <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          {mode === 'create'
+                            ? 'New stories start as Draft until you add and publish at least one chapter.'
+                            : 'Switch between Draft and Published anytime. Only admins can mark a story Inactive.'}
+                        </p>
+                      </div>
+                      <div className="inline-flex rounded-md border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-900">
+                        {(mode === 'create'
+                          ? (['draft'] as const)
+                          : (['draft', 'published'] as const)
+                        ).map((option) => {
+                          const active = status === option;
+                          const label = option === 'draft' ? 'Draft' : 'Published';
+                          return (
+                            <button
+                              key={option}
+                              type="button"
+                              disabled={isStatusLockedForWriter}
+                              onClick={() => setStatus(option)}
+                              className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                                active
+                                  ? option === 'published'
+                                    ? 'bg-teal-800 text-white dark:bg-teal-600'
+                                    : 'bg-amber-600 text-white dark:bg-amber-600'
+                                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                        {initialStatus === 'inactive' && (
+                          <span className="rounded bg-rose-700 px-2.5 py-1 text-[11px] font-medium text-white dark:bg-rose-600">
+                            Inactive
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {isStatusLockedForWriter && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        This story is inactive and hidden from readers. Only an admin can reactivate it.
+                      </p>
+                    )}
+                    {!isStatusLockedForWriter && accessTierLocked && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        You can unpublish this story back to Draft anytime. Access tier remains locked while published unless changed by an admin.
+                      </p>
+                    )}
+                    {status === 'published' && mode === 'edit' && (initialStory?.chapterCount ?? 0) === 0 && (
+                      <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                        Add at least one chapter before publishing this story.
+                      </p>
+                    )}
+                  </div>
+
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div>
                       <h3 className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -696,17 +888,6 @@ export function StorySettingsModal({
                         Control who can read this story and whether sign-in is required for locked chapters.
                       </p>
                     </div>
-                    {isAdmin && (
-                      <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={isPublished}
-                          onChange={(e) => setIsPublished(e.target.checked)}
-                          className="h-3.5 w-3.5 rounded accent-teal-700"
-                        />
-                        {isPublished ? 'Published' : 'Draft'}
-                      </label>
-                    )}
                   </div>
                   <div className="grid gap-3 sm:grid-cols-3">
                     {ACCESS_TIERS.map((tier) => {
@@ -747,8 +928,144 @@ export function StorySettingsModal({
                   </div>
                   {accessTierLocked && (
                     <p className="rounded-md border border-[#FA8072]/70 bg-[#FA8072]/18 px-3.5 py-2.5 text-xs font-medium leading-relaxed text-[#7A231B] dark:border-[#FA8072]/50 dark:bg-[#FA8072]/15 dark:text-[#FFD2CB]">
-                      The access mode options above are locked - connect admin, if you need to change. You can still edit all other story settings.
+                      The access mode options above are locked - connect admin, if you need to change. You can still edit all other story settings{accessTier === 'freemium' ? ' and choose which chapters stay free below' : ''}.
                     </p>
+                  )}
+
+                  {accessTier === 'freemium' && (
+                    <div className="space-y-3 rounded-lg border border-teal-200/80 bg-teal-50/40 p-4 dark:border-teal-800/60 dark:bg-teal-950/20">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            Freemium free chapters
+                          </h4>
+                          {storyChapters.length === 0 ? (
+                            <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                              Once you add chapters, you can pick which ones stay free here (minimum 20% free; a single published chapter always stays unlocked).
+                            </p>
+                          ) : (
+                            <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                              {selectedScopedFreeCount} of {scopedFreemiumChapters.length}{' '}
+                              {publishedStoryChapters.length > 0 ? 'published ' : ''}
+                              chapter{scopedFreemiumChapters.length === 1 ? '' : 's'} free · minimum{' '}
+                              {minFreeChapterCount} (20%)
+                              {isCustomFreemium ? ' · Custom selection' : ' · Default first 50%'}
+                            </p>
+                          )}
+                        </div>
+
+                        {storyChapters.length > 1 && !freemiumPickerDisabled && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={applyFirstHalfFree}
+                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                              First 50%
+                            </button>
+                            <button
+                              type="button"
+                              onClick={applyAllFree}
+                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                              All free
+                            </button>
+                            {isCustomFreemium && (
+                              <button
+                                type="button"
+                                onClick={applyResetDefaultFree}
+                                className="rounded px-2 py-1 text-[11px] font-medium text-teal-800 hover:bg-teal-100/70 dark:text-teal-300 dark:hover:bg-teal-900/40"
+                              >
+                                Reset default
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {storyChapters.length > 0 && publishedStoryChapters.length === 1 && (
+                        <p className="rounded-md border border-teal-200 bg-white/80 px-3 py-2 text-[11px] text-teal-900 dark:border-teal-800/70 dark:bg-slate-900/60 dark:text-teal-200">
+                          Only 1 published chapter exists — Freemium mode cannot lock it, so it stays open to all readers.
+                        </p>
+                      )}
+
+                      {freemiumBelowMinimum && (
+                        <p className="flex items-start gap-2 rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-[11px] font-medium text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/50 dark:text-rose-200">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            Select at least {minFreeChapterCount} of {scopedFreemiumChapters.length}{' '}
+                            {publishedStoryChapters.length > 0 ? 'published ' : ''}
+                            chapter{scopedFreemiumChapters.length === 1 ? '' : 's'} (20% minimum) to keep free before saving.
+                          </span>
+                        </p>
+                      )}
+
+                      {!freemiumBelowMinimum && freemiumSequenceWarning && (
+                        <p className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-200">
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <span>{freemiumSequenceWarning}</span>
+                        </p>
+                      )}
+
+                      {storyChapters.length > 0 && (
+                        <div className="studio-scroll max-h-56 divide-y divide-slate-200/80 overflow-y-auto rounded-md border border-slate-200 bg-white dark:divide-slate-800 dark:border-slate-700 dark:bg-slate-900">
+                          {storyChapters.map((ch) => {
+                            const isSolePublished = ch.id === solePublishedChapterId;
+                            const checked = effectiveSelectedFreeIds.has(ch.id);
+                            const disabled = freemiumPickerDisabled || isSolePublished;
+                            return (
+                              <label
+                                key={ch.id}
+                                className={`flex items-center justify-between gap-3 px-3 py-2 text-xs transition-colors ${
+                                  disabled
+                                    ? 'cursor-not-allowed bg-slate-50/70 opacity-80 dark:bg-slate-900/60'
+                                    : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-2.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={disabled}
+                                    onChange={() => toggleFreeChapterId(ch.id)}
+                                    className="h-3.5 w-3.5 rounded border-slate-300 text-teal-800 accent-teal-800 focus:ring-teal-700 dark:border-slate-600 dark:accent-teal-500"
+                                  />
+                                  <span className="font-mono text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                                    Ch {String(ch.chapterOrder).padStart(2, '0')}
+                                  </span>
+                                  <span className="truncate font-medium text-slate-800 dark:text-slate-100">
+                                    {ch.title}
+                                  </span>
+                                  {ch.isPublished === false && (
+                                    <span className="shrink-0 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                                      Draft
+                                    </span>
+                                  )}
+                                </span>
+                                <span
+                                  className={`shrink-0 text-[11px] font-medium ${
+                                    isSolePublished || checked
+                                      ? 'text-teal-700 dark:text-teal-400'
+                                      : 'text-slate-400 dark:text-slate-500'
+                                  }`}
+                                >
+                                  {isSolePublished ? (
+                                    'Required free'
+                                  ) : checked ? (
+                                    'Free'
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1">
+                                      <Lock className="h-3 w-3" />
+                                      Sign-in
+                                    </span>
+                                  )}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
 
@@ -1092,7 +1409,7 @@ export function StorySettingsModal({
 
           {/* Footer Navigation */}
           <div className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-200 px-6 py-4 dark:border-slate-800">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-3">
               {step > 0 ? (
                 <button
                   type="button"
@@ -1109,6 +1426,29 @@ export function StorySettingsModal({
                   className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   Cancel
+                </button>
+              )}
+              {mode === 'edit' && isAdmin && onSetStoryStatus && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    const nextStatus: StoryStatus =
+                      initialStatus === 'published' ? 'inactive' : 'published';
+                    void onSetStoryStatus(nextStatus);
+                    onClose();
+                  }}
+                  className={`text-xs font-medium hover:underline disabled:opacity-50 ${
+                    initialStatus === 'published'
+                      ? 'text-rose-700 dark:text-rose-400'
+                      : 'text-teal-800 dark:text-teal-400'
+                  }`}
+                >
+                  {initialStatus === 'published'
+                    ? 'Make inactive'
+                    : initialStatus === 'inactive'
+                    ? 'Reactivate & publish'
+                    : 'Publish story'}
                 </button>
               )}
             </div>

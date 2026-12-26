@@ -9,6 +9,7 @@ interface ReaderViewProps {
   chapter: Chapter;
   accessTier: AccessTier;
   freeChapterCount: number;
+  hasCustomFreeSelection?: boolean;
   prevChapter: Chapter | null;
   nextChapter: Chapter | null;
   onSelectChapter: (chapterId: string) => void;
@@ -48,6 +49,7 @@ export function ReaderView({
   chapter,
   accessTier,
   freeChapterCount,
+  hasCustomFreeSelection = false,
   prevChapter,
   nextChapter,
   onSelectChapter,
@@ -151,6 +153,8 @@ export function ReaderView({
   const lockReason =
     accessTier === 'premium'
       ? 'This is a Premium story. Sign in with your email to read all chapters.'
+      : hasCustomFreeSelection
+      ? `${freeChapterCount} selected ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free to preview. Sign in with your email to unlock the rest of this Freemium story.`
       : `The first ${freeChapterCount} ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free. Sign in with your email to unlock the rest of this Freemium story.`;
 
   return (

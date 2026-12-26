@@ -20,6 +20,7 @@ import {
   deleteStory,
   disconnectOpenRouter,
   disconnectGemini,
+  ensureFreemiumMinimumAfterChange,
   findExistingChapterForOutlineItem,
   getAccountSummary,
   getChapterById,
@@ -36,11 +37,13 @@ import {
   listStories,
   mergeChapterIntoTarget,
   parseSelectedModelsJson,
+  publishAllDraftChaptersForStory,
   recordChapterView,
   recordStoryView,
   replaceOutline,
   reorderOutline,
   resequenceChapters,
+  resetStoryFreeChapterSelection,
   restoreChapterRevision,
   saveOpenRouterConnection,
   splitChapterAtLine,
@@ -48,6 +51,8 @@ import {
   saveGeminiApiKey,
   saveGenerationRating,
   savePrompt,
+  setStoryFreeChapterIds,
+  toggleChapterFreeForFreemium,
   toggleChapterReaction,
   toggleStoryReaction,
   touchPrompt,
@@ -77,7 +82,13 @@ import {
 import {
   COVER_OPTIONS,
   OPENROUTER_PREFIX,
+  getDefaultFreeChapterIds,
+  getEffectiveFreeChapterIds,
   getFreeChapterCount,
+  getFreemiumSequenceWarning,
+  getMinFreeChapterCount,
+  hasCustomFreemiumSelection,
+  isChapterFreeInFreemium,
   isOpenRouterModelId,
 } from './src/types.ts';
 import type {
@@ -365,6 +376,7 @@ const lengthEnum = z.enum([
 const chapterKindEnum = z.enum(['chapter', 'plot_twist', 'character_arc']);
 
 const accessTierEnum = z.enum(['free', 'freemium', 'premium']);
+const storyStatusEnum = z.enum(['draft', 'published', 'inactive']);
 
 const coverCropSchema = z.object({
   zoom: z.number().min(1).max(2.5),
@@ -388,6 +400,7 @@ const createStorySchema = z.object({
   language: z.string().trim().min(1).max(60).default('English'),
   aiModel: z.string().trim().min(1).max(80).default('gemini-helium'),
   accessTier: accessTierEnum.default('free'),
+  status: storyStatusEnum.optional(),
   isPublished: z.boolean().optional(),
 });
 
@@ -435,7 +448,15 @@ const updateStorySchema = z.object({
   language: z.string().trim().min(1).max(60).optional(),
   aiModel: z.string().trim().min(1).max(80).optional(),
   accessTier: accessTierEnum.optional(),
+  freeChapterIds: z.array(z.string().min(1)).optional(),
+  resetFreeChapters: z.boolean().optional(),
+  status: storyStatusEnum.optional(),
   isPublished: z.boolean().optional(),
+  publishDraftChapters: z.boolean().optional(),
+});
+
+const toggleChapterFreeSchema = z.object({
+  isFree: z.boolean(),
 });
 
 const createChapterSchema = z.object({
@@ -450,6 +471,7 @@ const updateChapterSchema = z.object({
   content: z.string().max(250_000).optional(),
   kind: chapterKindEnum.optional(),
   isPublished: z.boolean().optional(),
+  unpublishStory: z.boolean().optional(),
   saveAsDraft: z.boolean().optional(),
   discardDraft: z.boolean().optional(),
   saveRevisionNote: z.string().max(200).optional(),
@@ -1253,7 +1275,13 @@ async function startServer(): Promise<void> {
   // Stories
   app.get('/api/stories', (req, res) => {
     try {
-      res.json({ stories: listStories(getActorKey(req)) });
+      const user = getAuthUserFromReq(req);
+      res.json({
+        stories: listStories(
+          getActorKey(req),
+          user ? { id: user.id, role: user.role } : null
+        ),
+      });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1263,11 +1291,30 @@ async function startServer(): Promise<void> {
     try {
       const user = getAuthUserFromReq(req)!;
       const parsed = createStorySchema.parse(req.body);
+      const requestedStatus =
+        parsed.status ?? (parsed.isPublished === true ? 'published' : 'draft');
+      if (user.role !== 'admin' && requestedStatus === 'inactive') {
+        res.status(403).json({
+          error: 'Only an admin can mark a story inactive.',
+          code: 'ADMIN_ONLY_STATUS',
+          retryable: false,
+        });
+        return;
+      }
+      if (requestedStatus === 'published') {
+        res.status(400).json({
+          error: 'Add at least one chapter before publishing this story.',
+          code: 'NO_CHAPTERS',
+          retryable: false,
+        });
+        return;
+      }
       const story = createStory({
         ...parsed,
         ownerId: user.id,
         authorName: parsed.authorName?.trim() || (user.role === 'writer' ? user.displayName || user.username || '' : ''),
-        isPublished: parsed.isPublished ?? true,
+        status: requestedStatus,
+        isPublished: false,
       });
       res.status(201).json({ story });
     } catch (err) {
@@ -1289,10 +1336,26 @@ async function startServer(): Promise<void> {
           (user.role === 'admin' ||
             (user.role === 'writer' && Boolean(story.ownerId) && story.ownerId === user.id))
       );
+      if (!canManage && story.status !== 'published') {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
       const visibleChapters = canManage
         ? story.chapters
         : story.chapters.filter((ch) => ch.isPublished !== false);
-      const freeCount = getFreeChapterCount(story.accessTier, visibleChapters.length);
+      const publishedVisibleChapters = visibleChapters.filter((ch) => ch.isPublished !== false);
+      const scopedForCount = publishedVisibleChapters.length > 0 ? publishedVisibleChapters : visibleChapters;
+      const customFreeActive = hasCustomFreemiumSelection(visibleChapters);
+      const freeCount =
+        story.accessTier === 'free'
+          ? visibleChapters.length
+          : story.accessTier === 'premium'
+          ? 0
+          : publishedVisibleChapters.length <= 1
+          ? publishedVisibleChapters.length || visibleChapters.length
+          : customFreeActive
+          ? scopedForCount.filter((ch) => ch.isFree === true).length
+          : getFreeChapterCount('freemium', scopedForCount.length);
       const totalWords = visibleChapters.reduce((sum, ch) => sum + ch.wordCount, 0);
 
       const chapters = visibleChapters.map((chapter, index) => {
@@ -1305,7 +1368,14 @@ async function startServer(): Promise<void> {
               draftUpdatedAt: null,
               hasUnpublishedDraft: false,
             };
-        const isLocked = !user && index >= freeCount;
+        let isLocked = false;
+        if (!user) {
+          if (story.accessTier === 'premium') {
+            isLocked = true;
+          } else if (story.accessTier === 'freemium') {
+            isLocked = !isChapterFreeInFreemium(chapter, index, visibleChapters);
+          }
+        }
         if (isLocked) {
           return {
             ...sanitized,
@@ -1341,28 +1411,196 @@ async function startServer(): Promise<void> {
       const user = getAuthUserFromReq(req)!;
       const parsed = updateStorySchema.parse(req.body);
 
-      // Published access-tier lock: once published, only admin can change Free/Freemium/Premium or unpublish
-      if (user.role !== 'admin' && existing.isPublished) {
-        if (parsed.accessTier !== undefined && parsed.accessTier !== existing.accessTier) {
+      const requestedStatus =
+        parsed.status !== undefined
+          ? parsed.status
+          : parsed.isPublished !== undefined
+          ? parsed.isPublished
+            ? 'published'
+            : existing.status === 'inactive'
+            ? 'inactive'
+            : 'draft'
+          : undefined;
+
+      // Role-based story lifecycle checks
+      if (user.role !== 'admin') {
+        if (requestedStatus === 'inactive') {
           res.status(403).json({
-            error: 'Only an admin can change the access tier of a published story.',
-            code: 'ACCESS_TIER_LOCKED',
+            error: 'Only an admin can mark a story inactive.',
+            code: 'ADMIN_ONLY_STATUS',
             retryable: false,
           });
           return;
         }
-        if (parsed.isPublished === false) {
-          res.status(403).json({
-            error: 'Only an admin can unpublish a published story.',
-            code: 'PUBLISH_STATE_LOCKED',
-            retryable: false,
-          });
-          return;
+        if (existing.status === 'inactive') {
+          if (requestedStatus !== undefined) {
+            res.status(403).json({
+              error: 'This story is inactive and can only be reactivated by an admin.',
+              code: 'STORY_INACTIVE_LOCKED',
+              retryable: false,
+            });
+            return;
+          }
+          if (parsed.accessTier !== undefined && parsed.accessTier !== existing.accessTier) {
+            res.status(403).json({
+              error: 'Only an admin can change the access tier of an inactive story.',
+              code: 'ACCESS_TIER_LOCKED',
+              retryable: false,
+            });
+            return;
+          }
+        }
+        if (existing.status === 'published') {
+          if (parsed.accessTier !== undefined && parsed.accessTier !== existing.accessTier) {
+            res.status(403).json({
+              error: 'Only an admin can change the access tier of a published story.',
+              code: 'ACCESS_TIER_LOCKED',
+              retryable: false,
+            });
+            return;
+          }
+          // Authors and admins can unpublish a published story back to draft;
+          // only admin can mark a story inactive (already checked above).
         }
       }
 
-      const story = updateStory(req.params.id, parsed);
-      res.json({ story });
+      // Publishing validation: require at least one chapter WITH content (and published).
+      let publishedDraftChapters = 0;
+      if (requestedStatus === 'published' && existing.status !== 'published') {
+        const detail = getStoryDetail(req.params.id);
+        const chapters = detail?.chapters ?? [];
+        if (chapters.length === 0) {
+          res.status(400).json({
+            error: 'Add at least one chapter with content before publishing this story.',
+            code: 'NO_CHAPTERS',
+            retryable: false,
+          });
+          return;
+        }
+        const nonEmptyPublished = chapters.filter(
+          (ch) => ch.isPublished !== false && ch.content.trim().length > 0
+        );
+        const nonEmptyDrafts = chapters.filter(
+          (ch) => ch.isPublished === false && (ch.draftContent ?? ch.content).trim().length > 0
+        );
+        const blankChapters = chapters.filter(
+          (ch) => (ch.draftContent ?? ch.content).trim().length === 0
+        );
+
+        if (nonEmptyPublished.length === 0) {
+          if (nonEmptyDrafts.length === 0) {
+            res.status(400).json({
+              error: 'All chapters in this story are blank. Add content to at least one chapter before publishing.',
+              code: 'EMPTY_CHAPTERS',
+              retryable: false,
+            });
+            return;
+          }
+          if (parsed.publishDraftChapters) {
+            publishedDraftChapters = publishAllDraftChaptersForStory(req.params.id);
+          } else {
+            const blankNote =
+              blankChapters.length > 0
+                ? ` (${blankChapters.length} blank chapter${blankChapters.length === 1 ? '' : 's'} will stay in Draft.)`
+                : '';
+            res.status(409).json({
+              error: `${nonEmptyDrafts.length} chapter${nonEmptyDrafts.length === 1 ? ' with content is' : 's with content are'} still in Draft. Publish ${nonEmptyDrafts.length === 1 ? 'it' : 'them'} along with the story so readers have content to read.${blankNote}`,
+              code: 'ONLY_DRAFT_CHAPTERS',
+              draftChapterCount: nonEmptyDrafts.length,
+              blankChapterCount: blankChapters.length,
+              retryable: false,
+            });
+            return;
+          }
+        }
+      }
+
+      const targetAccessTier = parsed.accessTier ?? existing.accessTier;
+      let normalizedFreeIds: string[] | null = null;
+      let sequenceWarning: string | null = null;
+
+      if (parsed.freeChapterIds !== undefined || parsed.resetFreeChapters) {
+        if (user.role !== 'admin' && existing.status === 'inactive') {
+          res.status(403).json({
+            error: 'This story is inactive and can only be modified by an admin.',
+            code: 'STORY_INACTIVE_LOCKED',
+            retryable: false,
+          });
+          return;
+        }
+        if (targetAccessTier !== 'freemium') {
+          res.status(400).json({
+            error: 'Free chapter selection only applies when the story is in Freemium mode.',
+            code: 'NOT_FREEMIUM',
+            retryable: false,
+          });
+          return;
+        }
+        if (parsed.freeChapterIds !== undefined) {
+          const detail = getStoryDetail(req.params.id);
+          const allChapters = detail?.chapters ?? [];
+          const validIds = new Set(allChapters.map((ch) => ch.id));
+          const chosenSet = new Set(parsed.freeChapterIds.filter((id) => validIds.has(id)));
+          const publishedChapters = allChapters.filter((ch) => ch.isPublished !== false);
+          if (publishedChapters.length === 1) {
+            chosenSet.add(publishedChapters[0].id);
+          } else if (allChapters.length === 1) {
+            chosenSet.add(allChapters[0].id);
+          }
+          const scoped = publishedChapters.length > 0 ? publishedChapters : allChapters;
+          const minFree = getMinFreeChapterCount(scoped.length);
+          const selectedScopedCount = scoped.filter((ch) => chosenSet.has(ch.id)).length;
+          if (scoped.length > 0 && selectedScopedCount < minFree) {
+            res.status(400).json({
+              error: `Select at least ${minFree} of ${scoped.length} ${publishedChapters.length > 0 ? 'published ' : ''}chapter${scoped.length === 1 ? '' : 's'} (20% minimum) to keep free in Freemium mode.`,
+              code: 'MIN_FREE_CHAPTERS',
+              minFreeCount: minFree,
+              retryable: false,
+            });
+            return;
+          }
+          normalizedFreeIds = Array.from(chosenSet);
+          sequenceWarning = getFreemiumSequenceWarning(scoped, chosenSet);
+        }
+      }
+
+      const {
+        publishDraftChapters: _ignoreFlag,
+        freeChapterIds: _ignoreFreeIds,
+        resetFreeChapters: _ignoreResetFree,
+        ...storyPatch
+      } = parsed;
+
+      updateStory(req.params.id, {
+        ...storyPatch,
+        ...(requestedStatus !== undefined
+          ? { status: requestedStatus, isPublished: requestedStatus === 'published' }
+          : {}),
+      });
+
+      if (parsed.resetFreeChapters) {
+        resetStoryFreeChapterSelection(req.params.id);
+      } else if (normalizedFreeIds !== null) {
+        setStoryFreeChapterIds(req.params.id, normalizedFreeIds);
+      } else if (
+        targetAccessTier === 'freemium' &&
+        existing.accessTier !== 'freemium'
+      ) {
+        const detail = getStoryDetail(req.params.id);
+        const allChapters = detail?.chapters ?? [];
+        if (hasCustomFreemiumSelection(allChapters)) {
+          const pub = allChapters.filter((c) => c.isPublished !== false);
+          const scoped = pub.length > 0 ? pub : allChapters;
+          const minFree = getMinFreeChapterCount(scoped.length);
+          const count = scoped.filter((c) => c.isFree === true).length;
+          if (count < minFree) {
+            resetStoryFreeChapterSelection(req.params.id);
+          }
+        }
+      }
+
+      const story = getStoryDetail(req.params.id, getActorKey(req));
+      res.json({ story, publishedDraftChapters, sequenceWarning });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1385,12 +1623,21 @@ async function startServer(): Promise<void> {
       const story = ensureCanManageStory(req, res, req.params.id);
       if (!story) return;
       const parsed = createChapterSchema.parse(req.body);
+      const wantPublished = parsed.isPublished ?? true;
+      if (wantPublished && parsed.content.trim().length === 0) {
+        res.status(400).json({
+          error: 'Add content to this chapter before publishing it.',
+          code: 'EMPTY_CHAPTER',
+          retryable: false,
+        });
+        return;
+      }
       const chapter = createChapter(
         req.params.id,
         parsed.title,
         parsed.content,
         parsed.kind,
-        parsed.isPublished ?? true
+        wantPublished
       );
       res.status(201).json({ chapter });
     } catch (err) {
@@ -1403,8 +1650,143 @@ async function startServer(): Promise<void> {
       const existing = ensureCanManageChapter(req, res, req.params.id);
       if (!existing) return;
       const parsed = updateChapterSchema.parse(req.body);
-      const chapter = updateChapter(req.params.id, parsed);
-      res.json({ chapter });
+      if (parsed.isPublished === true) {
+        const nextContent = parsed.content ?? existing.draftContent ?? existing.content;
+        if (nextContent.trim().length === 0) {
+          res.status(400).json({
+            error: 'Add content to this chapter before publishing it.',
+            code: 'EMPTY_CHAPTER',
+            retryable: false,
+          });
+          return;
+        }
+      }
+      let storyMovedToDraft = false;
+      if (parsed.isPublished === false && existing.isPublished !== false) {
+        const storyBefore = getStoryDetail(existing.storyId);
+        if (storyBefore?.status === 'published') {
+          const remainingPublished = storyBefore.chapters.filter(
+            (ch) => ch.id !== existing.id && ch.isPublished !== false && ch.content.trim().length > 0
+          );
+          if (remainingPublished.length === 0) {
+            if (!parsed.unpublishStory) {
+              res.status(409).json({
+                error:
+                  'This is the last published chapter in this published story. Moving it to Draft will leave no published chapters for readers. Move the story to Draft as well?',
+                code: 'LAST_PUBLISHED_CHAPTER',
+                retryable: false,
+              });
+              return;
+            }
+            storyMovedToDraft = true;
+          }
+        }
+      }
+
+      const { unpublishStory: _ignoreUnpublishStory, ...chapterPatch } = parsed;
+      const chapter = updateChapter(req.params.id, chapterPatch);
+      if (storyMovedToDraft) {
+        updateStory(existing.storyId, { status: 'draft', isPublished: false });
+      }
+      const freemiumAdjusted =
+        parsed.isPublished !== undefined
+          ? ensureFreemiumMinimumAfterChange(existing.storyId)
+          : false;
+      const story =
+        storyMovedToDraft || freemiumAdjusted || parsed.isPublished !== undefined
+          ? getStoryDetail(existing.storyId, getActorKey(req))
+          : null;
+      res.json({ chapter, story, storyMovedToDraft, freemiumAdjusted });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/chapters/:id/free', requireWriterOrAdmin, (req, res) => {
+    try {
+      const existing = ensureCanManageChapter(req, res, req.params.id);
+      if (!existing) return;
+      const user = getAuthUserFromReq(req)!;
+      const storyBefore = getStoryDetail(existing.storyId);
+      if (!storyBefore) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      if (user.role !== 'admin' && storyBefore.status === 'inactive') {
+        res.status(403).json({
+          error: 'This story is inactive and can only be modified by an admin.',
+          code: 'STORY_INACTIVE_LOCKED',
+          retryable: false,
+        });
+        return;
+      }
+      if (storyBefore.accessTier !== 'freemium') {
+        res.status(400).json({
+          error: 'Free chapter selection only applies when the story is in Freemium mode.',
+          code: 'NOT_FREEMIUM',
+          retryable: false,
+        });
+        return;
+      }
+
+      const parsed = toggleChapterFreeSchema.parse(req.body);
+      const allChapters = storyBefore.chapters;
+      const publishedChapters = allChapters.filter((ch) => ch.isPublished !== false);
+      const scoped = publishedChapters.length > 0 ? publishedChapters : allChapters;
+
+      const currentFreeIds = hasCustomFreemiumSelection(allChapters)
+        ? new Set(allChapters.filter((ch) => ch.isFree === true).map((ch) => ch.id))
+        : getDefaultFreeChapterIds(allChapters);
+
+      const nextFreeIds = new Set(currentFreeIds);
+      if (parsed.isFree) {
+        nextFreeIds.add(existing.id);
+      } else {
+        if (publishedChapters.length === 1 && existing.id === publishedChapters[0].id) {
+          res.status(400).json({
+            error: 'A single published chapter cannot be locked in Freemium mode.',
+            code: 'SINGLE_CHAPTER_LOCKED',
+            retryable: false,
+          });
+          return;
+        }
+        if (allChapters.length === 1) {
+          res.status(400).json({
+            error: 'A single chapter cannot be locked in Freemium mode.',
+            code: 'SINGLE_CHAPTER_LOCKED',
+            retryable: false,
+          });
+          return;
+        }
+        nextFreeIds.delete(existing.id);
+        const minFree = getMinFreeChapterCount(scoped.length);
+        const nextScopedCount = scoped.filter((ch) => nextFreeIds.has(ch.id)).length;
+        const chapterInScope = scoped.some((ch) => ch.id === existing.id);
+        if (chapterInScope && nextScopedCount < minFree) {
+          res.status(400).json({
+            error: `At least ${minFree} of ${scoped.length} ${publishedChapters.length > 0 ? 'published ' : ''}chapter${scoped.length === 1 ? '' : 's'} (20% minimum) must stay free in Freemium mode.`,
+            code: 'MIN_FREE_CHAPTERS',
+            minFreeCount: minFree,
+            retryable: false,
+          });
+          return;
+        }
+      }
+
+      const chapter = toggleChapterFreeForFreemium(storyBefore.id, existing.id, parsed.isFree);
+      const updatedStory = getStoryDetail(storyBefore.id, getActorKey(req));
+      const updatedEffectiveIds = updatedStory
+        ? getEffectiveFreeChapterIds(updatedStory.chapters)
+        : nextFreeIds;
+      const updatedScoped = updatedStory
+        ? (() => {
+            const pub = updatedStory.chapters.filter((ch) => ch.isPublished !== false);
+            return pub.length > 0 ? pub : updatedStory.chapters;
+          })()
+        : scoped;
+      const sequenceWarning = getFreemiumSequenceWarning(updatedScoped, updatedEffectiveIds);
+
+      res.json({ chapter, story: updatedStory, sequenceWarning });
     } catch (err) {
       handleRouteError(res, err);
     }
@@ -1414,8 +1796,37 @@ async function startServer(): Promise<void> {
     try {
       const existing = ensureCanManageChapter(req, res, req.params.id);
       if (!existing) return;
+      const unpublishStory = req.query.unpublishStory === 'true';
+      let storyMovedToDraft = false;
+
+      if (existing.isPublished !== false) {
+        const storyBefore = getStoryDetail(existing.storyId);
+        if (storyBefore?.status === 'published') {
+          const remainingPublished = storyBefore.chapters.filter(
+            (ch) => ch.id !== existing.id && ch.isPublished !== false && ch.content.trim().length > 0
+          );
+          if (remainingPublished.length === 0) {
+            if (!unpublishStory) {
+              res.status(409).json({
+                error:
+                  'This is the last published chapter in this published story. Deleting it will leave no published chapters for readers. Delete it and move the story to Draft?',
+                code: 'LAST_PUBLISHED_CHAPTER',
+                retryable: false,
+              });
+              return;
+            }
+            storyMovedToDraft = true;
+          }
+        }
+      }
+
       deleteChapter(req.params.id);
-      res.json({ deleted: true });
+      if (storyMovedToDraft) {
+        updateStory(existing.storyId, { status: 'draft', isPublished: false });
+      }
+      const freemiumAdjusted = ensureFreemiumMinimumAfterChange(existing.storyId);
+      const story = getStoryDetail(existing.storyId, getActorKey(req));
+      res.json({ deleted: true, storyMovedToDraft, freemiumAdjusted, story });
     } catch (err) {
       handleRouteError(res, err);
     }

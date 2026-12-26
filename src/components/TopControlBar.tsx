@@ -108,7 +108,7 @@ export function TopControlBar({
   activeChapterTitle,
   readerDock,
 }: TopControlBarProps) {
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
   const isGenerating = generatingAction !== null || continuing || brainstorming;
   const hasPrompt = promptText.trim().length >= 3;
 

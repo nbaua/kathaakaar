@@ -27,7 +27,7 @@ import { loadReaderPrefs, saveReaderPrefs, useReadAloud } from './hooks/useReadA
 import type { ReaderPreferences } from './hooks/useReadAloud';
 import { isChapterMarkedRead } from './utils/recentReads';
 import type { ReadStateMap, RecentReadEntry } from './utils/recentReads';
-import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, isOpenRouterModelId } from './types';
+import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, hasCustomFreemiumSelection, isOpenRouterModelId } from './types';
 import type {
   AccessTier,
   AuthUser,
@@ -43,6 +43,7 @@ import type {
   Story,
   StoryDetail,
   StoryLength,
+  StoryStatus,
   TargetAudience,
   WritingStyle,
 } from './types';
@@ -167,6 +168,15 @@ export default function App() {
   // Modals & notices
   const [storyModal, setStoryModal] = useState<'create' | 'edit' | null>(null);
   const [savingStory, setSavingStory] = useState(false);
+  const [pendingPublishPrompt, setPendingPublishPrompt] = useState<{
+    storyId: string;
+    title: string;
+    draftChapterCount: number;
+    blankChapterCount?: number;
+    payload?: StoryPayload;
+    closeStoryModal?: boolean;
+  } | null>(null);
+  const [publishingWithDrafts, setPublishingWithDrafts] = useState(false);
   const [mergeSourceChapter, setMergeSourceChapter] = useState<Chapter | null>(null);
   const [splitRequest, setSplitRequest] = useState<{
     chapter: Chapter;
@@ -190,7 +200,7 @@ export default function App() {
   const [insertSvgRequest, setInsertSvgRequest] = useState<{ svg: string; nonce: number } | null>(null);
   const [confirmState, setConfirmState] = useState<
     | { kind: 'story'; id: string; title: string }
-    | { kind: 'chapter'; id: string; title: string }
+    | { kind: 'chapter'; id: string; title: string; unpublishStory?: boolean; warningMessage?: string }
     | null
   >(null);
   const [deleting, setDeleting] = useState(false);
@@ -354,6 +364,7 @@ export default function App() {
         aiModel: story.aiModel,
         accessTier: story.accessTier,
         ownerId: story.ownerId,
+        status: story.status,
         isPublished: story.isPublished,
         freeChapterCount: story.freeChapterCount,
         chapterCount: story.chapterCount,
@@ -859,15 +870,44 @@ export default function App() {
         const { story } = await api.createStory(payload);
         setStoryModal(null);
         await refreshActiveStory(story.id);
-        setView('reader');
-        showToast(`Created "${story.title}" in SQLite.`);
+        setView(story.status === 'draft' ? 'editor' : 'reader');
+        showToast(
+          story.status === 'draft'
+            ? `Created "${story.title}" as Draft.`
+            : `Created "${story.title}" in SQLite.`
+        );
       } else if (storyModal === 'edit' && activeStory) {
-        await api.updateStory(activeStory.id, payload);
+        const { sequenceWarning } = await api.updateStory(activeStory.id, payload);
         setStoryModal(null);
         await refreshActiveStory(activeStory.id, activeChapterId);
-        showToast('Story context options saved.');
+        showToast(
+          sequenceWarning
+            ? 'Story settings saved. Note: free chapters are not in sequence.'
+            : 'Story context options saved.'
+        );
       }
     } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.code === 'ONLY_DRAFT_CHAPTERS' &&
+        storyModal === 'edit' &&
+        activeStory
+      ) {
+        const details = err.details as { draftChapterCount?: number; blankChapterCount?: number } | undefined;
+        const count = Number(
+          details?.draftChapterCount ??
+            activeStory.chapters.filter((c) => c.isPublished === false).length
+        );
+        setPendingPublishPrompt({
+          storyId: activeStory.id,
+          title: payload.title || activeStory.title,
+          draftChapterCount: Math.max(1, count),
+          blankChapterCount: Number(details?.blankChapterCount ?? 0),
+          payload,
+          closeStoryModal: true,
+        });
+        return;
+      }
       throw err instanceof Error ? err : new Error('Could not save story settings.');
     } finally {
       setSavingStory(false);
@@ -896,17 +936,56 @@ export default function App() {
         }
         showToast(`Deleted "${confirmState.title}".`);
       } else if (confirmState.kind === 'chapter' && activeStory) {
-        await api.deleteChapter(confirmState.id);
+        const res = await api.deleteChapter(confirmState.id, Boolean(confirmState.unpublishStory));
         if (recentGen?.chapterId === confirmState.id) setRecentGen(null);
         if (recentAppend?.chapterId === confirmState.id) setRecentAppend(null);
-        await refreshActiveStory(
-          activeStory.id,
-          activeChapterId === confirmState.id ? null : activeChapterId
-        );
-        showToast(`Deleted "${confirmState.title}".`);
+        if (res.story) {
+          setActiveStory(res.story);
+          setStories((prev) =>
+            prev.map((s) =>
+              s.id === res.story!.id
+                ? {
+                    ...s,
+                    status: res.story!.status,
+                    isPublished: res.story!.isPublished,
+                    chapterCount: res.story!.chapterCount,
+                    totalWords: res.story!.totalWords,
+                    freeChapterCount: res.story!.freeChapterCount,
+                    updatedAt: res.story!.updatedAt,
+                  }
+                : s
+            )
+          );
+          if (activeChapterId === confirmState.id) {
+            setActiveChapterId(res.story.chapters[0]?.id ?? null);
+          }
+        } else {
+          await refreshActiveStory(
+            activeStory.id,
+            activeChapterId === confirmState.id ? null : activeChapterId
+          );
+        }
+        const suffix = res.storyMovedToDraft
+          ? ' Story moved to Draft.'
+          : res.freemiumAdjusted
+          ? ' Another chapter was set free to maintain the 20% freemium minimum.'
+          : '';
+        showToast(`Deleted "${confirmState.title}".${suffix}`);
       }
       setConfirmState(null);
     } catch (err) {
+      if (
+        confirmState.kind === 'chapter' &&
+        err instanceof ApiError &&
+        err.code === 'LAST_PUBLISHED_CHAPTER'
+      ) {
+        setConfirmState({
+          ...confirmState,
+          unpublishStory: true,
+          warningMessage: err.message,
+        });
+        return;
+      }
       setError({
         message:
           err instanceof Error
@@ -917,6 +996,108 @@ export default function App() {
       setConfirmState(null);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleSetStoryStatus = async (
+    storyId: string,
+    title: string,
+    nextStatus: StoryStatus
+  ) => {
+    try {
+      const { story: updated } = await api.updateStory(storyId, {
+        status: nextStatus,
+        isPublished: nextStatus === 'published',
+      });
+      setStories((prev) =>
+        prev.map((s) =>
+          s.id === storyId
+            ? {
+                ...s,
+                status: updated.status,
+                isPublished: updated.isPublished,
+                updatedAt: updated.updatedAt,
+              }
+            : s
+        )
+      );
+      if (activeStory?.id === storyId) {
+        setActiveStory(updated);
+      }
+      const msg =
+        nextStatus === 'published'
+          ? `Published "${title}".`
+          : nextStatus === 'inactive'
+          ? `Marked "${title}" inactive (hidden from readers).`
+          : `Moved "${title}" to Draft.`;
+      showToast(msg);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'ONLY_DRAFT_CHAPTERS') {
+        const details = err.details as { draftChapterCount?: number; blankChapterCount?: number } | undefined;
+        const count = Number(details?.draftChapterCount ?? 1);
+        setPendingPublishPrompt({
+          storyId,
+          title,
+          draftChapterCount: Math.max(1, count),
+          blankChapterCount: Number(details?.blankChapterCount ?? 0),
+        });
+        return;
+      }
+      setError({
+        message: err instanceof Error ? err.message : 'Could not update story status.',
+        retryable: false,
+      });
+    }
+  };
+
+  const confirmPublishWithDraftChapters = async () => {
+    if (!pendingPublishPrompt) return;
+    setPublishingWithDrafts(true);
+    setError(null);
+    try {
+      const { story: updated, publishedDraftChapters = 0 } = await api.updateStory(
+        pendingPublishPrompt.storyId,
+        {
+          ...(pendingPublishPrompt.payload ?? {}),
+          status: 'published',
+          isPublished: true,
+          publishDraftChapters: true,
+        }
+      );
+      setStories((prev) =>
+        prev.map((s) =>
+          s.id === pendingPublishPrompt.storyId
+            ? {
+                ...s,
+                status: updated.status,
+                isPublished: updated.isPublished,
+                chapterCount: updated.chapterCount,
+                totalWords: updated.totalWords,
+                updatedAt: updated.updatedAt,
+              }
+            : s
+        )
+      );
+      if (activeStory?.id === pendingPublishPrompt.storyId) {
+        setActiveStory(updated);
+      }
+      if (pendingPublishPrompt.closeStoryModal) {
+        setStoryModal(null);
+      }
+      const chNote =
+        publishedDraftChapters > 0
+          ? ` along with ${publishedDraftChapters} chapter${publishedDraftChapters === 1 ? '' : 's'}`
+          : '';
+      showToast(`Published "${pendingPublishPrompt.title}"${chNote}.`);
+      setPendingPublishPrompt(null);
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not publish story and chapters.',
+        retryable: false,
+      });
+      setPendingPublishPrompt(null);
+    } finally {
+      setPublishingWithDrafts(false);
     }
   };
 
@@ -960,6 +1141,49 @@ export default function App() {
         message: err instanceof Error ? err.message : 'Could not save option.',
         retryable: false,
       });
+    }
+  };
+
+  const [togglingFreeChapterId, setTogglingFreeChapterId] = useState<string | null>(null);
+
+  const handleToggleChapterFree = async (chapterId: string, nextIsFree: boolean) => {
+    if (!activeStory) return;
+    setTogglingFreeChapterId(chapterId);
+    setError(null);
+    try {
+      const { story: updated, sequenceWarning } = await api.setChapterFree(chapterId, nextIsFree);
+      setActiveStory(updated);
+      setStories((prev) =>
+        prev.map((s) =>
+          s.id === updated.id
+            ? {
+                ...s,
+                freeChapterCount: updated.freeChapterCount,
+                updatedAt: updated.updatedAt,
+              }
+            : s
+        )
+      );
+      if (sequenceWarning) {
+        showToast(
+          nextIsFree
+            ? 'Marked chapter free. Warning: free chapters are not in sequence.'
+            : 'Locked chapter behind sign-in. Warning: free chapters are not in sequence.'
+        );
+      } else {
+        showToast(
+          nextIsFree
+            ? 'Chapter is now free for all readers.'
+            : 'Chapter now requires reader sign-in.'
+        );
+      }
+    } catch (err) {
+      setError({
+        message: err instanceof Error ? err.message : 'Could not update chapter access.',
+        retryable: false,
+      });
+    } finally {
+      setTogglingFreeChapterId(null);
     }
   };
 
@@ -1626,6 +1850,7 @@ export default function App() {
               loading={loadingStories}
               canCreateStory={isStaff}
               canManageStory={canManageStory}
+              isAdmin={isAdmin}
               isAuthenticated={Boolean(user)}
               recentReads={recentReads}
               readState={readState}
@@ -1634,6 +1859,9 @@ export default function App() {
               onOpenStory={(id, chapterId) => void handleOpenStory(id, chapterId)}
               onCreateNew={() => setStoryModal('create')}
               onDeleteStory={(id, title) => void handleDeleteStory(id, title)}
+              onSetStoryStatus={(id, title, nextStatus) =>
+                void handleSetStoryStatus(id, title, nextStatus)
+              }
             />
           </main>
         ) : (
@@ -1647,6 +1875,14 @@ export default function App() {
               story={activeStory}
               stories={stories}
               mode={view === 'reader' || !canEditActiveStory ? 'reader' : 'editor'}
+              isAdmin={isAdmin}
+              onSetStoryStatus={(nextStatus) =>
+                void handleSetStoryStatus(activeStory.id, activeStory.title, nextStatus)
+              }
+              onToggleChapterFree={(chapterId, nextIsFree) =>
+                void handleToggleChapterFree(chapterId, nextIsFree)
+              }
+              togglingFreeChapterId={togglingFreeChapterId}
               activeChapterId={activeChapter?.id ?? null}
               readChapterIds={user ? readState[activeStory.id]?.readChapterIds ?? [] : []}
               isStoryManuallyRead={user ? Boolean(readState[activeStory.id]?.manuallyRead) : false}
@@ -1857,12 +2093,32 @@ export default function App() {
                 </div>
               ) : view === 'editor' && canEditActiveStory ? (
                 <MonacoChapterEditor
+                  key={activeChapter.id}
                   story={activeStory}
                   chapter={activeChapter}
                   theme={theme}
                   language={language}
                   aiModel={aiModel}
                   onChapterUpdated={handleChapterUpdated}
+                  onStoryUpdated={(updatedStory, notice) => {
+                    setActiveStory(updatedStory);
+                    setStories((prev) =>
+                      prev.map((s) =>
+                        s.id === updatedStory.id
+                          ? {
+                              ...s,
+                              status: updatedStory.status,
+                              isPublished: updatedStory.isPublished,
+                              chapterCount: updatedStory.chapterCount,
+                              totalWords: updatedStory.totalWords,
+                              freeChapterCount: updatedStory.freeChapterCount,
+                              updatedAt: updatedStory.updatedAt,
+                            }
+                          : s
+                      )
+                    );
+                    if (notice) showToast(notice);
+                  }}
                   onOpenSvgModal={() => setShowSvgModal(true)}
                   insertSvgRequest={insertSvgRequest}
                   onSvgInserted={() => setInsertSvgRequest(null)}
@@ -1882,6 +2138,7 @@ export default function App() {
                     activeStory.freeChapterCount ??
                     getFreeChapterCount(activeStory.accessTier, activeStory.chapters.length)
                   }
+                  hasCustomFreeSelection={hasCustomFreemiumSelection(activeStory.chapters)}
                   prevChapter={prevChapter}
                   nextChapter={nextChapter}
                   onSelectChapter={handleReaderSelectChapter}
@@ -1982,8 +2239,73 @@ export default function App() {
           defaultAuthorName={user?.role === 'writer' ? user.displayName || user.username || '' : ''}
           openRouterModels={openRouterCatalog.length > 0 ? openRouterCatalog : openRouterConfig.selectedModels}
           onSave={handleSaveStoryModal}
+          onSetStoryStatus={
+            storyModal === 'edit' && activeStory
+              ? (nextStatus) => handleSetStoryStatus(activeStory.id, activeStory.title, nextStatus)
+              : undefined
+          }
           onClose={() => setStoryModal(null)}
         />
+      )}
+
+      {pendingPublishPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="publish-drafts-title"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-[#111820]">
+            <h3
+              id="publish-drafts-title"
+              className="font-display text-lg font-semibold text-slate-900 dark:text-slate-50"
+            >
+              Publish draft chapters too?
+            </h3>
+            <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300">
+              {pendingPublishPrompt.draftChapterCount} chapter
+              {pendingPublishPrompt.draftChapterCount === 1 ? ' with content is' : 's with content are'}{' '}
+              still in Draft inside{' '}
+              <span className="font-medium text-slate-900 dark:text-slate-100">
+                “{pendingPublishPrompt.title}”
+              </span>
+              . Would you like to publish{' '}
+              {pendingPublishPrompt.draftChapterCount === 1 ? 'it' : 'them'} together with the
+              story so readers have content to read?
+              {(pendingPublishPrompt.blankChapterCount ?? 0) > 0 && (
+                <>
+                  {' '}
+                  <span className="text-amber-700 dark:text-amber-400">
+                    ({pendingPublishPrompt.blankChapterCount} blank chapter
+                    {pendingPublishPrompt.blankChapterCount === 1 ? '' : 's'} will stay in Draft.)
+                  </span>
+                </>
+              )}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={publishingWithDrafts}
+                onClick={() => setPendingPublishPrompt(null)}
+                className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={publishingWithDrafts}
+                onClick={() => void confirmPublishWithDraftChapters()}
+                className="rounded-md bg-teal-800 px-4 py-2 text-xs font-medium text-white hover:bg-teal-900 disabled:opacity-50 dark:bg-teal-600 dark:hover:bg-teal-500"
+              >
+                {publishingWithDrafts
+                  ? 'Publishing…'
+                  : `Publish ${
+                      pendingPublishPrompt.draftChapterCount === 1 ? 'chapter' : 'chapters'
+                    } & story`}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {isAdmin && showOpenRouterModal && (
@@ -2125,13 +2447,24 @@ export default function App() {
           ? stories.some((s) => s.id === confirmState.id && canManageStory(s))
           : canEditActiveStory) && (
         <ConfirmDialog
-          title="Hey, are you sure?"
+          title={
+            confirmState.kind === 'chapter' && confirmState.unpublishStory
+              ? 'Last published chapter'
+              : 'Hey, are you sure?'
+          }
           message={
             confirmState.kind === 'story'
               ? `This will permanently delete the story "${confirmState.title}" along with all of its chapters, revisions, and outline from SQLite.`
-              : `This will permanently delete the chapter "${confirmState.title}" and its saved revisions from SQLite.`
+              : confirmState.warningMessage ??
+                `This will permanently delete the chapter "${confirmState.title}" and its saved revisions from SQLite.`
           }
-          confirmLabel={confirmState.kind === 'story' ? 'Delete Story' : 'Delete Chapter'}
+          confirmLabel={
+            confirmState.kind === 'story'
+              ? 'Delete Story'
+              : confirmState.unpublishStory
+              ? 'Delete & Move Story to Draft'
+              : 'Delete Chapter'
+          }
           busy={deleting}
           onConfirm={() => void executeConfirmedDelete()}
           onCancel={() => {

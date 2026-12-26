@@ -62,7 +62,7 @@ export const ACCESS_TIERS: Array<{ id: AccessTier; label: string; description: s
   {
     id: 'freemium',
     label: 'Freemium',
-    description: 'First 50% of chapters (rounded down) free; remaining locked until sign-in.',
+    description: 'Choose which chapters stay free (min 20%; defaults to first 50%). A single published chapter stays unlocked.',
   },
   { id: 'premium', label: 'Premium', description: 'Requires reader sign-in to read.' },
 ];
@@ -88,9 +88,12 @@ export const GENRES: string[] = [
   'Drama',
 ];
 
+export type StoryStatus = 'draft' | 'published' | 'inactive';
+
 export interface Story {
   id: string;
   ownerId: string | null;
+  status: StoryStatus;
   isPublished: boolean;
   title: string;
   synopsis: string;
@@ -144,6 +147,7 @@ export interface Chapter {
   draftContent?: string | null;
   draftUpdatedAt?: string | null;
   hasUnpublishedDraft?: boolean;
+  isFree?: boolean | null;
   isLocked?: boolean;
   viewCount?: number;
   likeCount?: number;
@@ -332,7 +336,83 @@ export function normalizeCoverCrop(raw?: Partial<CoverCrop> | null): CoverCrop {
 export function getFreeChapterCount(accessTier: AccessTier, totalChapters: number): number {
   if (accessTier === 'free') return totalChapters;
   if (accessTier === 'premium') return 0;
+  if (totalChapters <= 1) return totalChapters;
   return Math.floor(totalChapters / 2);
+}
+
+export function hasCustomFreemiumSelection(chapters: Array<Pick<Chapter, 'isFree'>>): boolean {
+  return chapters.some((ch) => ch.isFree === true || ch.isFree === false);
+}
+
+export function getDefaultFreeChapterIds(chapters: Array<Pick<Chapter, 'id'>>): Set<string> {
+  const count = getFreeChapterCount('freemium', chapters.length);
+  return new Set(chapters.slice(0, count).map((ch) => ch.id));
+}
+
+export function getMinFreeChapterCount(totalChapters: number): number {
+  if (totalChapters <= 0) return 0;
+  if (totalChapters === 1) return 1;
+  return Math.max(1, Math.ceil(totalChapters * 0.2));
+}
+
+export function getEffectiveFreeChapterIds(
+  chapters: Array<Pick<Chapter, 'id' | 'isFree' | 'isPublished'>>
+): Set<string> {
+  const freeIds = new Set<string>();
+  const hasCustom = hasCustomFreemiumSelection(chapters);
+  const defaultCount = getFreeChapterCount('freemium', chapters.length);
+  chapters.forEach((ch, index) => {
+    if (hasCustom ? ch.isFree === true : index < defaultCount) {
+      freeIds.add(ch.id);
+    }
+  });
+  const published = chapters.filter((ch) => ch.isPublished !== false);
+  if (published.length === 1) {
+    freeIds.add(published[0].id);
+  } else if (chapters.length === 1) {
+    freeIds.add(chapters[0].id);
+  }
+  return freeIds;
+}
+
+export function getFreemiumSequenceWarning(
+  chapters: Array<Pick<Chapter, 'id'>>,
+  freeIds: Set<string>
+): string | null {
+  if (chapters.length <= 1 || freeIds.size === 0 || freeIds.size >= chapters.length) {
+    return null;
+  }
+  const freeIndices = chapters
+    .map((ch, idx) => (freeIds.has(ch.id) ? idx : -1))
+    .filter((idx) => idx >= 0);
+  if (freeIndices.length === 0) return null;
+
+  const isContiguousFromStart = freeIndices.every((idx, pos) => idx === pos);
+  if (isContiguousFromStart) return null;
+
+  const skippedStart = freeIndices[0] > 0;
+  const hasGap = freeIndices.some((idx, pos) => pos > 0 && idx !== freeIndices[pos - 1] + 1);
+  if (skippedStart && hasGap) {
+    return 'Selected free chapters do not start from the first chapter and have gaps. Readers will hit a sign-in lock before reaching later free chapters — you can still keep this selection.';
+  }
+  if (skippedStart) {
+    return 'Selected free chapters do not start from the first chapter. Readers will see a sign-in lock on the opening chapter — you can still keep this selection.';
+  }
+  return 'Selected free chapters are not in sequence. Readers will hit a sign-in lock between free chapters — you can still keep this selection.';
+}
+
+export function isChapterFreeInFreemium(
+  chapter: Pick<Chapter, 'id' | 'isFree' | 'isPublished'>,
+  index: number,
+  allChapters: Array<Pick<Chapter, 'id' | 'isFree' | 'isPublished'>>
+): boolean {
+  const published = allChapters.filter((ch) => ch.isPublished !== false);
+  if (published.length === 1 && chapter.id === published[0].id) return true;
+  if (allChapters.length <= 1) return true;
+  if (hasCustomFreemiumSelection(allChapters)) {
+    return chapter.isFree === true;
+  }
+  return index < getFreeChapterCount('freemium', allChapters.length);
 }
 
 export function countWords(text: string): number {
