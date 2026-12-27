@@ -1773,7 +1773,7 @@ export default function App() {
 
   return (
     <div
-      className={`flex min-h-screen flex-col bg-white text-[#001E2B] dark:bg-[#001E2B] dark:text-[#E8EDEB] ${
+      className={`flex min-h-screen flex-col bg-white text-[#001E2B] dark:bg-[#0B0F14] dark:text-[#E5E9F0] ${
         hasWorkspace ? 'lg:h-screen lg:min-h-0 lg:overflow-hidden' : ''
       }`}
     >

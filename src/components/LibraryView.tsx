@@ -721,7 +721,7 @@ export function LibraryView({
                             className="h-3 w-3"
                             aria-hidden="true"
                           />
-                        ) : story.accessTier === 'premium' && !isAuthenticated ? (
+                        ) : story.accessTier === 'premium' ? (
                           <Crown
                             fill="#FFF2C7"
                             stroke="#996515"
@@ -737,12 +737,12 @@ export function LibraryView({
                           />
                         )}
                         <span
-                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                        className={`rounded-full border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
                           story.accessTier === 'premium'
-                            ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                            ? 'border-[#996515] bg-[#FFF2C7] text-[#996515] dark:border-[#B08D57] dark:bg-[#4A3820]/70 dark:text-[#F0D58A]'
                             : story.accessTier === 'freemium'
-                            ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300'
-                            : 'bg-pink-100 text-pink-600 dark:bg-slate-800 dark:text-slate-300'
+                            ? 'border-[#297d78] bg-[#CCFAF0] text-[#297d78] dark:border-[#53A69F] dark:bg-[#173F3C]/70 dark:text-[#A7E6DE]'
+                            : 'border-[#F400A1] bg-[#FFB6C1]/70 text-[#B00068] dark:border-[#F400A1] dark:bg-[#542039]/70 dark:text-[#FF9BCB]'
                         }`}
                       >
                         {story.accessTier}

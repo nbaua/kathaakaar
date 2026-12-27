@@ -141,8 +141,8 @@
   }
 
   html.dark body {
-    background-color: #001e2b;
-    color: #e8edeb;
+    background-color: #0b0f14;
+    color: #e5e9f0;
   }
 
   button,
@@ -189,6 +189,33 @@ html.dark .text-slate-500 {
 
 html.dark .text-slate-300 {
   color: #e8edeb !important;
+}
+
+/* Dark-mode charcoal surface hierarchy. Keep variation limited so panels,
+   cards, and controls feel cohesive rather than like unrelated backgrounds. */
+html.dark [class*="dark:bg-[#001E2B]"],
+html.dark [class*="dark:bg-[#0B0F14]"],
+html.dark [class*="dark:bg-slate-950"] {
+  background-color: #0b0f14 !important;
+}
+
+html.dark [class*="dark:bg-[#112733]"],
+html.dark [class*="dark:bg-[#0E1319]"],
+html.dark [class*="dark:bg-[#11161D]"],
+html.dark [class*="dark:bg-[#0F141A]"],
+html.dark .dark\:bg-slate-900 {
+  background-color: #11161d !important;
+}
+
+html.dark [class*="dark:bg-[#141A23]"],
+html.dark [class*="dark:bg-[#173442]"],
+html.dark .dark\:bg-slate-800 {
+  background-color: #141a23 !important;
+}
+
+html.dark [class*="dark:hover:bg-slate-800"]:hover,
+html.dark [class*="dark:hover:bg-slate-900"]:hover {
+  background-color: #141a23 !important;
 }
 
 /* Custom subtle scrollbars for reading desk & chapter list */
