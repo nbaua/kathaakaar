@@ -401,7 +401,7 @@ export function ChapterSidebar({
                       {chapter.isLocked && (
                         <Lock
                           className="mt-1 h-3 w-3 text-slate-400 dark:text-slate-500"
-                          aria-label="Sign in required"
+                          aria-label={chapter.lockReason === 'subscription' ? 'Premium subscription required' : 'Sign in required'}
                         />
                       )}
                     </div>
@@ -420,7 +420,9 @@ export function ChapterSidebar({
                           </>
                         ) : null}
                         {chapter.isLocked ? (
-                          <>Sign in to read · Words: {chapter.wordCount.toLocaleString()}</>
+                          <>
+                            {chapter.lockReason === 'subscription' ? 'Premium' : 'Sign in to read'} · Words: {chapter.wordCount.toLocaleString()}
+                          </>
                         ) : (
                           <>Words: {chapter.wordCount.toLocaleString()}</>
                         )}

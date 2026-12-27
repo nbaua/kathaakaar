@@ -47,6 +47,18 @@ import {
   restoreChapterRevision,
   saveOpenRouterConnection,
   splitChapterAtLine,
+  cancelUserSubscription,
+  countAdmins,
+  getAdminOverview,
+  getBillingPlans,
+  getCancellationQuote,
+  getUserByEmail,
+  getUserById,
+  listAdminPayments,
+  listAdminStories,
+  listAdminUsers,
+  listUserPayments,
+  recordTestSubscriptionCheckout,
   syncOutlineWithChapters,
   saveGeminiApiKey,
   saveGenerationRating,
@@ -58,6 +70,8 @@ import {
   touchPrompt,
   setUserChapterRead,
   setUserStoryRead,
+  updateAdminUser,
+  updateBillingPlans,
   updateChapter,
   updateOpenRouterSelectedModels,
   updateOutlineItem,
@@ -716,6 +730,16 @@ async function startServer(): Promise<void> {
         });
         return;
       }
+      if (staff.isBlocked) {
+        res.status(403).json({
+          error: staff.blockedReason
+            ? `Your account has been blocked: ${staff.blockedReason}`
+            : 'Your account has been blocked by an administrator.',
+          code: 'ACCOUNT_BLOCKED',
+          retryable: false,
+        });
+        return;
+      }
       const { token, expiresAt } = createSession(staff.id);
       res.cookie(SESSION_COOKIE, token, getCookieOptions(req, SESSION_COOKIE_MAX_AGE_MS));
       res.json({ user: { ...staff, expiresAt } });
@@ -729,6 +753,17 @@ async function startServer(): Promise<void> {
   app.post('/api/auth/request-code', (req, res) => {
     try {
       const parsed = requestCodeSchema.parse(req.body);
+      const existing = getUserByEmail(parsed.email);
+      if (existing && existing.is_blocked) {
+        res.status(403).json({
+          error: existing.blocked_reason
+            ? `Your account has been blocked: ${existing.blocked_reason}`
+            : 'Your account has been blocked by an administrator.',
+          code: 'ACCOUNT_BLOCKED',
+          retryable: false,
+        });
+        return;
+      }
       const { expiresAt } = createEmailLoginCode(parsed.email);
       res.json({
         sent: true,
@@ -747,8 +782,18 @@ async function startServer(): Promise<void> {
       const user = verifyEmailLoginCode(parsed.email, parsed.code);
       if (!user) {
         res.status(401).json({
-          error: 'Invalid or expired 4-digit code. Request a new code or use 1111 for MVP access.',
+          error: 'Invalid or expired 4-digit code. Request a new code.',
           code: 'INVALID_CODE',
+          retryable: false,
+        });
+        return;
+      }
+      if (user.isBlocked) {
+        res.status(403).json({
+          error: user.blockedReason
+            ? `Your account has been blocked: ${user.blockedReason}`
+            : 'Your account has been blocked by an administrator.',
+          code: 'ACCOUNT_BLOCKED',
           retryable: false,
         });
         return;
@@ -1272,6 +1317,340 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Billing & Subscriptions (Stripe Test Mode Simulator + configurable admin pricing)
+  const checkoutSchema = z.object({
+    plan: z.enum(['monthly', 'yearly']),
+    cardholderName: z.string().trim().min(2).max(120),
+    cardNumber: z.string().trim().min(12).max(24),
+    cardExpiry: z.string().trim().min(4).max(7),
+    cardCvc: z.string().trim().min(3).max(4),
+  });
+
+  const updatePricingSchema = z.object({
+    monthlyPriceCents: z.number().int().min(0).max(10_000_000).optional(),
+    yearlyPriceCents: z.number().int().min(0).max(100_000_000).optional(),
+    currency: z.enum(['USD', 'INR', 'EUR', 'GBP']).optional(),
+    billingEnabled: z.boolean().optional(),
+  });
+
+  const updateAdminUserSchema = z.object({
+    isBlocked: z.boolean().optional(),
+    blockedReason: z.string().trim().max(300).optional(),
+    role: z.enum(['admin', 'writer', 'reader']).optional(),
+    subscriptionAction: z.enum(['grant_monthly', 'grant_yearly', 'revoke']).optional(),
+  });
+
+  const detectCardBrand = (digits: string): string => {
+    if (digits.startsWith('4')) return 'Visa';
+    if (/^5[1-5]/.test(digits) || /^2[2-7]/.test(digits)) return 'Mastercard';
+    if (/^3[47]/.test(digits)) return 'Amex';
+    if (/^6(?:011|5)/.test(digits)) return 'Discover';
+    return 'Card';
+  };
+
+  app.get('/api/billing/plans', (_req, res) => {
+    try {
+      res.json({ plans: getBillingPlans() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/billing/subscription', (req, res) => {
+    const user = getAuthUserFromReq(req);
+    if (!user) {
+      res.status(401).json({
+        error: 'Sign in to view your subscription.',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+      });
+      return;
+    }
+    try {
+      res.json({
+        user,
+        plans: getBillingPlans(),
+        payments: listUserPayments(user.id, 10),
+        cancellationQuote: getCancellationQuote(user.id),
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/billing/cancel-preview', (req, res) => {
+    const user = getAuthUserFromReq(req);
+    if (!user) {
+      res.status(401).json({
+        error: 'Sign in to preview cancellation details.',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+      });
+      return;
+    }
+    try {
+      res.json({ quote: getCancellationQuote(user.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/billing/checkout', (req, res) => {
+    const user = getAuthUserFromReq(req);
+    if (!user) {
+      res.status(401).json({
+        error: 'Please sign in before subscribing.',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+      });
+      return;
+    }
+    try {
+      const plans = getBillingPlans();
+      if (!plans.billingEnabled) {
+        res.status(400).json({
+          error: 'Premium subscriptions are currently paused by the administrator.',
+          code: 'BILLING_DISABLED',
+          retryable: false,
+        });
+        return;
+      }
+      const parsed = checkoutSchema.parse(req.body);
+      const digits = parsed.cardNumber.replace(/\D/g, '');
+      if (digits.length < 13 || digits.length > 19) {
+        res.status(400).json({
+          error: 'Enter a valid card number (use test card 4242 4242 4242 4242).',
+          code: 'INVALID_CARD',
+          retryable: false,
+        });
+        return;
+      }
+      const expiryMatch = parsed.cardExpiry.replace(/\s+/g, '').match(/^(\d{2})\/?(\d{2}|\d{4})$/);
+      if (!expiryMatch) {
+        res.status(400).json({
+          error: 'Enter expiry as MM/YY.',
+          code: 'INVALID_EXPIRY',
+          retryable: false,
+        });
+        return;
+      }
+      const expMonth = Number(expiryMatch[1]);
+      const rawYear = Number(expiryMatch[2]);
+      const expYear = rawYear < 100 ? 2000 + rawYear : rawYear;
+      const now = new Date();
+      if (
+        expMonth < 1 ||
+        expMonth > 12 ||
+        expYear < now.getUTCFullYear() ||
+        (expYear === now.getUTCFullYear() && expMonth < now.getUTCMonth() + 1)
+      ) {
+        res.status(400).json({
+          error: 'Card expiry date is in the past.',
+          code: 'CARD_EXPIRED',
+          retryable: false,
+        });
+        return;
+      }
+      if (!/^\d{3,4}$/.test(parsed.cardCvc)) {
+        res.status(400).json({
+          error: 'Enter a valid 3 or 4 digit CVC.',
+          code: 'INVALID_CVC',
+          retryable: false,
+        });
+        return;
+      }
+
+      // Standard Stripe test-decline cards end in 0002 or match 4000000000000002
+      const isDeclinedTestCard =
+        digits === '4000000000000002' || digits.endsWith('0002');
+      const cardBrand = detectCardBrand(digits);
+      const cardLast4 = digits.slice(-4);
+
+      // Never store raw card number or CVV — only brand + last 4 digits
+      const result = recordTestSubscriptionCheckout({
+        userId: user.id,
+        plan: parsed.plan,
+        cardBrand,
+        cardLast4,
+        succeed: !isDeclinedTestCard,
+        sessionExpiresAt: user.expiresAt,
+      });
+      if (!result) {
+        res.status(404).json({ error: 'Account not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+
+      if (isDeclinedTestCard) {
+        res.status(402).json({
+          error: 'Your test card was declined (simulated Stripe decline). Try 4242 4242 4242 4242.',
+          code: 'CARD_DECLINED',
+          retryable: false,
+          payment: result.payment,
+        });
+        return;
+      }
+
+      res.status(201).json({
+        user: result.user,
+        payment: result.payment,
+        plans,
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/billing/cancel', (req, res) => {
+    const user = getAuthUserFromReq(req);
+    if (!user) {
+      res.status(401).json({
+        error: 'Sign in to manage your subscription.',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+      });
+      return;
+    }
+    try {
+      const result = cancelUserSubscription(user.id, user.expiresAt);
+      if (!result) {
+        res.status(404).json({ error: 'Account not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Admin Dashboard Routes
+  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+    try {
+      res.json({ overview: getAdminOverview() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/admin/users', requireAdmin, (req, res) => {
+    try {
+      res.json(
+        listAdminUsers({
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          role: typeof req.query.role === 'string' ? req.query.role : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          page: Number(req.query.page ?? 1),
+          pageSize: Number(req.query.pageSize ?? 10),
+        })
+      );
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/admin/users/:id', requireAdmin, (req, res) => {
+    try {
+      const actor = getAuthUserFromReq(req)!;
+      const target = getUserById(req.params.id);
+      if (!target) {
+        res.status(404).json({ error: 'User not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const parsed = updateAdminUserSchema.parse(req.body);
+      if (target.id === actor.id && parsed.isBlocked === true) {
+        res.status(400).json({
+          error: 'You cannot block your own admin account.',
+          code: 'SELF_BLOCK_FORBIDDEN',
+          retryable: false,
+        });
+        return;
+      }
+      if (target.id === actor.id && parsed.role && parsed.role !== 'admin') {
+        res.status(400).json({
+          error: 'You cannot remove admin privileges from your own account.',
+          code: 'SELF_DEMOTE_FORBIDDEN',
+          retryable: false,
+        });
+        return;
+      }
+      if (
+        target.role === 'admin' &&
+        (parsed.isBlocked === true || (parsed.role && parsed.role !== 'admin')) &&
+        countAdmins() <= 1
+      ) {
+        res.status(400).json({
+          error: 'At least one active admin account must remain.',
+          code: 'LAST_ADMIN',
+          retryable: false,
+        });
+        return;
+      }
+
+      const updated = updateAdminUser(target.id, parsed);
+      res.json({ user: updated });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/admin/stories', requireAdmin, (req, res) => {
+    try {
+      res.json(
+        listAdminStories({
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          accessTier: typeof req.query.accessTier === 'string' ? req.query.accessTier : undefined,
+          page: Number(req.query.page ?? 1),
+          pageSize: Number(req.query.pageSize ?? 10),
+        })
+      );
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/admin/pricing', requireAdmin, (_req, res) => {
+    try {
+      res.json({ plans: getBillingPlans() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/admin/pricing', requireAdmin, (req, res) => {
+    try {
+      const parsed = updatePricingSchema.parse(req.body);
+      if (
+        parsed.monthlyPriceCents !== undefined &&
+        parsed.yearlyPriceCents !== undefined &&
+        parsed.yearlyPriceCents < parsed.monthlyPriceCents
+      ) {
+        res.status(400).json({
+          error: 'Yearly price should be greater than or equal to the monthly price.',
+          code: 'INVALID_PRICING',
+          retryable: false,
+        });
+        return;
+      }
+      const plans = updateBillingPlans(parsed);
+      res.json({ plans });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/admin/payments', requireAdmin, (req, res) => {
+    try {
+      res.json(
+        listAdminPayments({
+          page: Number(req.query.page ?? 1),
+          pageSize: Number(req.query.pageSize ?? 10),
+        })
+      );
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   // Stories
   app.get('/api/stories', (req, res) => {
     try {
@@ -1358,6 +1737,8 @@ async function startServer(): Promise<void> {
           : getFreeChapterCount('freemium', scopedForCount.length);
       const totalWords = visibleChapters.reduce((sum, ch) => sum + ch.wordCount, 0);
 
+      const hasPremiumAccess = Boolean(canManage || user?.hasActivePremium);
+
       const chapters = visibleChapters.map((chapter, index) => {
         const sanitized = canManage
           ? chapter
@@ -1369,23 +1750,32 @@ async function startServer(): Promise<void> {
               hasUnpublishedDraft: false,
             };
         let isLocked = false;
-        if (!user) {
-          if (story.accessTier === 'premium') {
+        let lockReason: 'sign_in' | 'subscription' | null = null;
+
+        if (story.accessTier === 'premium') {
+          if (!hasPremiumAccess) {
             isLocked = true;
-          } else if (story.accessTier === 'freemium') {
-            isLocked = !isChapterFreeInFreemium(chapter, index, visibleChapters);
+            lockReason = 'subscription';
+          }
+        } else if (story.accessTier === 'freemium') {
+          if (!user && !isChapterFreeInFreemium(chapter, index, visibleChapters)) {
+            isLocked = true;
+            lockReason = 'sign_in';
           }
         }
+
         if (isLocked) {
           return {
             ...sanitized,
             content: '',
             isLocked: true,
+            lockReason,
           };
         }
         return {
           ...sanitized,
           isLocked: false,
+          lockReason: null,
         };
       });
 
@@ -1395,6 +1785,7 @@ async function startServer(): Promise<void> {
           chapterCount: visibleChapters.length,
           totalWords,
           freeChapterCount: freeCount,
+          hasPremiumAccess,
           chapters,
         },
       });

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Eye,
   LogOut,
+  Shield,
   ThumbsDown,
   ThumbsUp,
   User,
@@ -16,10 +17,11 @@ export type AccountModalTab = 'profile' | 'stories';
 interface AccountMenuProps {
   user: AuthUser;
   onOpenModal: (tab: AccountModalTab) => void;
+  onOpenAdmin?: () => void;
   onLogout: () => void;
 }
 
-export function AccountMenu({ user, onOpenModal, onLogout }: AccountMenuProps) {
+export function AccountMenu({ user, onOpenModal, onOpenAdmin, onLogout }: AccountMenuProps) {
   const [open, setOpen] = useState(false);
   const [summary, setSummary] = useState<AccountSummary | null>(null);
   const [loading, setLoading] = useState(false);
@@ -166,6 +168,21 @@ export function AccountMenu({ user, onOpenModal, onLogout }: AccountMenuProps) {
                 <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                   {summary?.stats.publishedCount ?? 0}
                 </span>
+              </button>
+            )}
+
+            {user.role === 'admin' && onOpenAdmin && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenAdmin();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-teal-800 transition-colors hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-950/40"
+              >
+                <Shield className="h-3.5 w-3.5" />
+                Admin Dashboard
               </button>
             )}
 

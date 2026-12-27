@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Check, Eye, Lock } from 'lucide-react';
-import type { AccessTier, Chapter, ReactionType } from '../types';
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Crown, Eye, Lock } from 'lucide-react';
+import { formatPrice } from '../types';
+import type { AccessTier, BillingPlans, Chapter, ReactionType } from '../types';
 import type { ReaderPreferences } from '../hooks/useReadAloud';
 import { ReactionBar } from './ReactionBar';
 import { RichTextView } from './RichTextView';
@@ -10,6 +11,8 @@ interface ReaderViewProps {
   accessTier: AccessTier;
   freeChapterCount: number;
   hasCustomFreeSelection?: boolean;
+  isAuthenticated?: boolean;
+  billingPlans?: BillingPlans | null;
   prevChapter: Chapter | null;
   nextChapter: Chapter | null;
   onSelectChapter: (chapterId: string) => void;
@@ -22,6 +25,7 @@ interface ReaderViewProps {
   restoreRequest: { chapterId: string; scrollPct: number; nonce: number } | null;
   onRestoreApplied: () => void;
   onRequestSignIn: (reason?: string) => void;
+  onRequestSubscribe?: (initialPlan?: 'monthly' | 'yearly') => void;
 }
 
 const MEASURE_CLASSES: Record<ReaderPreferences['measure'], string> = {
@@ -50,6 +54,8 @@ export function ReaderView({
   accessTier,
   freeChapterCount,
   hasCustomFreeSelection = false,
+  isAuthenticated = false,
+  billingPlans,
   prevChapter,
   nextChapter,
   onSelectChapter,
@@ -62,6 +68,7 @@ export function ReaderView({
   restoreRequest,
   onRestoreApplied,
   onRequestSignIn,
+  onRequestSubscribe,
 }: ReaderViewProps) {
   const scrollRef = useRef<HTMLElement | null>(null);
   const [rulerY, setRulerY] = useState<number | null>(null);
@@ -150,12 +157,22 @@ export function ReaderView({
 
   const isInk = prefs.paperTone === 'ink';
 
-  const lockReason =
-    accessTier === 'premium'
-      ? 'This is a Premium story. Sign in with your email to read all chapters.'
-      : hasCustomFreeSelection
-      ? `${freeChapterCount} selected ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free to preview. Sign in with your email to unlock the rest of this Freemium story.`
-      : `The first ${freeChapterCount} ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free. Sign in with your email to unlock the rest of this Freemium story.`;
+  const isSubscriptionLock =
+    chapter.lockReason === 'subscription' || accessTier === 'premium';
+  const monthlyPrice = billingPlans
+    ? formatPrice(billingPlans.monthlyPriceCents, billingPlans.currency)
+    : '$19.99';
+  const yearlyPrice = billingPlans
+    ? formatPrice(billingPlans.yearlyPriceCents, billingPlans.currency)
+    : '$199.99';
+
+  const lockReason = isSubscriptionLock
+    ? isAuthenticated
+      ? `This is a Premium story. Subscribe for ${monthlyPrice}/month or ${yearlyPrice}/year to unlock all premium stories.`
+      : `This is a Premium story. Sign in and subscribe (${monthlyPrice}/month or ${yearlyPrice}/year) to unlock all chapters.`
+    : hasCustomFreeSelection
+    ? `${freeChapterCount} selected ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free to preview. Sign in with your email to unlock the rest of this Freemium story.`
+    : `The first ${freeChapterCount} ${freeChapterCount === 1 ? 'chapter is' : 'chapters are'} free. Sign in with your email to unlock the rest of this Freemium story.`;
 
   return (
     <div className={`relative flex min-h-0 flex-1 flex-col ${outerBg}`}>
@@ -202,21 +219,45 @@ export function ReaderView({
           {chapter.isLocked ? (
             <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-300/90 bg-slate-50/70 px-6 py-14 text-center dark:border-slate-700 dark:bg-slate-900/40">
               <div className="flex h-11 w-11 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
-                <Lock className="h-5 w-5" />
+                {isSubscriptionLock ? <Crown className="h-5 w-5 text-amber-600 dark:text-amber-400" /> : <Lock className="h-5 w-5" />}
               </div>
               <h2 className="mt-4 font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
-                {accessTier === 'premium' ? 'Premium chapter' : 'Sign in to continue reading'}
+                {isSubscriptionLock
+                  ? isAuthenticated
+                    ? 'Upgrade to unlock this chapter'
+                    : 'Premium story'
+                  : 'Sign in to continue reading'}
               </h2>
               <p className="mt-2 max-w-md text-sm leading-relaxed text-slate-600 dark:text-slate-400">
                 {lockReason}
               </p>
-              <button
-                type="button"
-                onClick={() => onRequestSignIn(lockReason)}
-                className="mt-6 rounded-md bg-teal-800 px-5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
-              >
-                Sign in with Email
-              </button>
+
+              {isSubscriptionLock && isAuthenticated && onRequestSubscribe ? (
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => onRequestSubscribe('monthly')}
+                    className="rounded-md border border-slate-300 bg-white px-4 py-2.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Monthly · {monthlyPrice}/mo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRequestSubscribe('yearly')}
+                    className="rounded-md bg-teal-800 px-5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-teal-900 whitespace-nowrap dark:bg-teal-600 dark:hover:bg-teal-500"
+                  >
+                    Yearly · {yearlyPrice}/yr
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onRequestSignIn(lockReason)}
+                  className="mt-6 rounded-md bg-teal-800 px-5 py-2.5 text-xs font-medium text-white transition-colors hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
+                >
+                  {isSubscriptionLock ? 'Sign in to subscribe' : 'Sign in with Email'}
+                </button>
+              )}
             </div>
           ) : (
             <RichTextView

@@ -465,22 +465,6 @@ export function LibraryView({
             ))}
           </div>
         </section>
-      ) : !isAuthenticated && stories.length > 0 ? (
-        <div className="mt-8 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/70 px-4 py-2.5 text-xs text-slate-600 dark:border-slate-800 dark:bg-[#11161D]/70 dark:text-slate-400">
-          <span className="inline-flex items-center gap-2">
-            <Clock className="h-3.5 w-3.5 shrink-0 text-teal-800 dark:text-teal-400" />
-            Sign in to save your reading progress and continue stories across sessions.
-          </span>
-          {onRequestSignIn && (
-            <button
-              type="button"
-              onClick={() => onRequestSignIn('Sign in to save your reading progress and pick up where you left off.')}
-              className="font-medium text-teal-800 transition-colors hover:text-teal-950 hover:underline dark:text-teal-400 dark:hover:text-teal-300"
-            >
-              Sign in
-            </button>
-          )}
-        </div>
       ) : null}
 
       {/* Our Latest Stories + Search / Filter Controls */}

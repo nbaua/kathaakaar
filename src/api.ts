@@ -1,8 +1,13 @@
 import type {
   AccessTier,
   AccountSummary,
+  AdminOverview,
+  AdminStoryRecord,
+  AdminUserRecord,
   AuthUser,
+  BillingPlans,
   BrainstormPath,
+  CancellationQuote,
   Chapter,
   ChapterKind,
   ChapterRevision,
@@ -15,6 +20,7 @@ import type {
   OpenRouterConfigState,
   OpenRouterModelOption,
   OutlineItem,
+  PaginatedResult,
   ParagraphToolMode,
   ReactionType,
   ReadingProgress,
@@ -23,7 +29,10 @@ import type {
   StoryDetail,
   StoryLength,
   StoryStatus,
+  SubscriptionPayment,
+  SubscriptionPlan,
   TargetAudience,
+  UserRole,
   WritingStyle,
 } from './types';
 
@@ -650,4 +659,110 @@ export const api = {
         body: JSON.stringify({ reaction }),
       }
     ),
+
+  // Billing & Subscriptions
+  getBillingPlans: () => request<{ plans: BillingPlans }>('/api/billing/plans'),
+
+  getSubscription: () =>
+    request<{
+      user: AuthUser;
+      plans: BillingPlans;
+      payments: SubscriptionPayment[];
+      cancellationQuote: CancellationQuote | null;
+    }>('/api/billing/subscription'),
+
+  getCancellationPreview: () =>
+    request<{ quote: CancellationQuote | null }>('/api/billing/cancel-preview'),
+
+  checkoutSubscription: (payload: {
+    plan: SubscriptionPlan;
+    cardholderName: string;
+    cardNumber: string;
+    cardExpiry: string;
+    cardCvc: string;
+  }) =>
+    request<{ user: AuthUser; payment: SubscriptionPayment; plans: BillingPlans }>(
+      '/api/billing/checkout',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  cancelSubscription: () =>
+    request<{
+      user: AuthUser;
+      refundPayment: SubscriptionPayment | null;
+      quote: CancellationQuote | null;
+    }>('/api/billing/cancel', { method: 'POST' }),
+
+  // Admin Dashboard
+  getAdminOverview: () =>
+    request<{ overview: AdminOverview }>('/api/admin/overview'),
+
+  getAdminUsers: (params: {
+    search?: string;
+    role?: string;
+    status?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.role) qs.set('role', params.role);
+    if (params.status) qs.set('status', params.status);
+    qs.set('page', String(params.page ?? 1));
+    qs.set('pageSize', String(params.pageSize ?? 10));
+    return request<PaginatedResult<AdminUserRecord>>(`/api/admin/users?${qs.toString()}`);
+  },
+
+  updateAdminUser: (
+    userId: string,
+    payload: {
+      isBlocked?: boolean;
+      blockedReason?: string;
+      role?: UserRole;
+      subscriptionAction?: 'grant_monthly' | 'grant_yearly' | 'revoke';
+    }
+  ) =>
+    request<{ user: AdminUserRecord }>(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  getAdminStories: (params: {
+    search?: string;
+    status?: string;
+    accessTier?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.status) qs.set('status', params.status);
+    if (params.accessTier) qs.set('accessTier', params.accessTier);
+    qs.set('page', String(params.page ?? 1));
+    qs.set('pageSize', String(params.pageSize ?? 10));
+    return request<PaginatedResult<AdminStoryRecord>>(`/api/admin/stories?${qs.toString()}`);
+  },
+
+  getAdminPricing: () => request<{ plans: BillingPlans }>('/api/admin/pricing'),
+
+  updateAdminPricing: (payload: {
+    monthlyPriceCents?: number;
+    yearlyPriceCents?: number;
+    currency?: string;
+    billingEnabled?: boolean;
+  }) =>
+    request<{ plans: BillingPlans }>('/api/admin/pricing', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  getAdminPayments: (params: { page?: number; pageSize?: number }) => {
+    const qs = new URLSearchParams();
+    qs.set('page', String(params.page ?? 1));
+    qs.set('pageSize', String(params.pageSize ?? 10));
+    return request<PaginatedResult<SubscriptionPayment>>(`/api/admin/payments?${qs.toString()}`);
+  },
 };

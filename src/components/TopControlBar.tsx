@@ -31,7 +31,7 @@ import type {
   StoryDetail,
 } from '../types';
 
-export type WorkspaceView = 'library' | 'reader' | 'editor';
+export type WorkspaceView = 'library' | 'reader' | 'editor' | 'admin';
 
 interface TopControlBarProps {
   view: WorkspaceView;
@@ -162,6 +162,19 @@ export function TopControlBar({
               Editor
             </button>
           )}
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => onChangeView('admin')}
+              className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+                view === 'admin'
+                  ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
+                  : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              Admin
+            </button>
+          )}
         </nav>
 
         <div className="flex items-center gap-2 shrink-0">
@@ -198,6 +211,7 @@ export function TopControlBar({
             <AccountMenu
               user={user}
               onOpenModal={onOpenAccountModal}
+              onOpenAdmin={isAdmin ? () => onChangeView('admin') : undefined}
               onLogout={onLogout}
             />
           ) : (

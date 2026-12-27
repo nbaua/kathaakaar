@@ -4,6 +4,7 @@ import { api, ApiError } from './api';
 import type { StoryPayload } from './api';
 import type { AccountModalTab } from './components/AccountMenu';
 import { AccountProfileModal } from './components/AccountProfileModal';
+import { AdminDashboard } from './components/AdminDashboard';
 import { AuthModal } from './components/AuthModal';
 import type { AuthTab } from './components/AuthModal';
 import { ChapterSidebar } from './components/ChapterSidebar';
@@ -20,6 +21,7 @@ import { ReaderView } from './components/ReaderView';
 import { RichTextView } from './components/RichTextView';
 import { SplitChapterModal } from './components/SplitChapterModal';
 import { StorySettingsModal } from './components/StorySettingsModal';
+import { SubscriptionModal } from './components/SubscriptionModal';
 import { SvgIllustrationModal } from './components/SvgIllustrationModal';
 import { TopControlBar } from './components/TopControlBar';
 import type { WorkspaceView } from './components/TopControlBar';
@@ -31,6 +33,7 @@ import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, hasCu
 import type {
   AccessTier,
   AuthUser,
+  BillingPlans,
   BrainstormPath,
   Chapter,
   ContinueDestination,
@@ -44,6 +47,7 @@ import type {
   StoryDetail,
   StoryLength,
   StoryStatus,
+  SubscriptionPlan,
   TargetAudience,
   WritingStyle,
 } from './types';
@@ -206,6 +210,17 @@ export default function App() {
   const [deleting, setDeleting] = useState(false);
 
   const [accountModalTab, setAccountModalTab] = useState<AccountModalTab | null>(null);
+  const [billingPlans, setBillingPlans] = useState<BillingPlans>({
+    monthlyPriceCents: 1999,
+    yearlyPriceCents: 19999,
+    currency: 'USD',
+    billingEnabled: true,
+    mode: 'stripe_test',
+  });
+  const [subscriptionModal, setSubscriptionModal] = useState<{
+    initialPlan?: SubscriptionPlan;
+    contextTitle?: string;
+  } | null>(null);
   const [reactingStory, setReactingStory] = useState(false);
   const [reactingChapter, setReactingChapter] = useState(false);
 
@@ -256,13 +271,17 @@ export default function App() {
   const loadLibrary = useCallback(async () => {
     setLoadingStories(true);
     try {
-      const [meRes, storiesRes] = await Promise.all([
+      const [meRes, storiesRes, billingRes] = await Promise.all([
         api.getMe().catch(() => ({ user: null })),
         api.listStories(),
+        api.getBillingPlans().catch(() => null),
       ]);
       const currentUser = meRes.user ?? null;
       setUser(currentUser);
       setStories(storiesRes.stories);
+      if (billingRes?.plans) {
+        setBillingPlans(billingRes.plans);
+      }
       if (currentUser) {
         void api
           .getReadingState()
@@ -629,8 +648,11 @@ export default function App() {
     setShowOutline(false);
     setShowSvgModal(false);
     setMergeSourceChapter(null);
+    setSubscriptionModal(null);
     if (view === 'editor') {
       setView(activeStory ? 'reader' : 'library');
+    } else if (view === 'admin') {
+      setView('library');
     }
     void api
       .listStories()
@@ -1132,7 +1154,7 @@ export default function App() {
           patch.accessTier === 'freemium'
             ? `Marked Freemium: first ${freeCount} of ${updated.chapters.length} chapters free.`
             : patch.accessTier === 'premium'
-            ? 'Marked Premium: sign-in required to read.'
+            ? 'Marked Premium: active subscription required to read.'
             : 'Marked Free: all chapters open to everyone.';
         showToast(msg);
       }
@@ -1745,6 +1767,13 @@ export default function App() {
         <TopControlBar
           view={view}
           onChangeView={(nextView) => {
+            if (nextView === 'admin' && !isAdmin) {
+              setAuthModal({
+                tab: 'writer',
+                reason: 'Administrator access is required for the Admin Dashboard.',
+              });
+              return;
+            }
             if (nextView === 'editor' && !canEditActiveStory) {
               setAuthModal({
                 tab: 'writer',
@@ -1843,7 +1872,27 @@ export default function App() {
           </div>
         )}
 
-        {view === 'library' || !activeStory ? (
+        {view === 'admin' && isAdmin && user ? (
+          <main className="flex-1">
+            <AdminDashboard
+              currentUser={user}
+              onOpenStory={(id) => void handleOpenStory(id)}
+              onPlansUpdated={(nextPlans) => setBillingPlans(nextPlans)}
+              onStoriesChanged={() => {
+                void api
+                  .listStories()
+                  .then((res) => setStories(res.stories))
+                  .catch(() => {
+                    // non-fatal refresh
+                  });
+                if (activeStory) {
+                  void refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
+                }
+              }}
+              onToast={showToast}
+            />
+          </main>
+        ) : view === 'library' || !activeStory ? (
           <main className="flex-1">
             <LibraryView
               stories={stories}
@@ -2139,6 +2188,8 @@ export default function App() {
                     getFreeChapterCount(activeStory.accessTier, activeStory.chapters.length)
                   }
                   hasCustomFreeSelection={hasCustomFreemiumSelection(activeStory.chapters)}
+                  isAuthenticated={Boolean(user)}
+                  billingPlans={billingPlans}
                   prevChapter={prevChapter}
                   nextChapter={nextChapter}
                   onSelectChapter={handleReaderSelectChapter}
@@ -2155,6 +2206,19 @@ export default function App() {
                   restoreRequest={restoreRequest}
                   onRestoreApplied={handleRestoreApplied}
                   onRequestSignIn={(reason) => setAuthModal({ tab: 'reader', reason })}
+                  onRequestSubscribe={(initialPlan) => {
+                    if (!user) {
+                      setAuthModal({
+                        tab: 'reader',
+                        reason: 'Sign in with your email first to subscribe to Premium.',
+                      });
+                      return;
+                    }
+                    setSubscriptionModal({
+                      initialPlan: initialPlan ?? 'yearly',
+                      contextTitle: activeStory.title,
+                    });
+                  }}
                   onReactToChapter={(r) => void handleReactToChapter(activeChapter.id, r)}
                   reactingChapter={reactingChapter}
                 />
@@ -2226,7 +2290,31 @@ export default function App() {
           user={user}
           onUserUpdated={(updatedUser) => setUser(updatedUser)}
           onOpenStory={(id) => void handleOpenStory(id)}
+          onOpenSubscription={() => {
+            setAccountModalTab(null);
+            setSubscriptionModal({ initialPlan: 'yearly' });
+          }}
           onClose={() => setAccountModalTab(null)}
+        />
+      )}
+
+      {user && subscriptionModal && (
+        <SubscriptionModal
+          user={user}
+          plans={billingPlans}
+          initialPlan={subscriptionModal.initialPlan}
+          contextTitle={subscriptionModal.contextTitle}
+          onSuccess={(updatedUser, payment) => {
+            setUser(updatedUser);
+            setSubscriptionModal(null);
+            if (activeStory) {
+              void refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
+            }
+            showToast(
+              `Premium ${payment.plan} plan active (${payment.cardBrand} ···· ${payment.cardLast4}).`
+            );
+          }}
+          onClose={() => setSubscriptionModal(null)}
         />
       )}
 

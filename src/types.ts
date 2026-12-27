@@ -40,6 +40,12 @@ export interface EngagementStats {
   userReaction: ReactionType | null;
 }
 
+export type SubscriptionPlan = 'monthly' | 'yearly';
+
+export type SubscriptionStatus = 'none' | 'active' | 'cancelled' | 'expired';
+
+export type ChapterLockReason = 'sign_in' | 'subscription';
+
 export interface AuthUser {
   id: string;
   role: UserRole;
@@ -47,7 +53,123 @@ export interface AuthUser {
   username: string | null;
   displayName?: string | null;
   bio?: string | null;
+  isBlocked?: boolean;
+  blockedReason?: string;
+  subscriptionTier?: SubscriptionPlan | null;
+  subscriptionStatus?: SubscriptionStatus;
+  subscriptionStartedAt?: string | null;
+  subscriptionExpiresAt?: string | null;
+  hasActivePremium?: boolean;
   expiresAt: string;
+}
+
+export interface BillingPlans {
+  monthlyPriceCents: number;
+  yearlyPriceCents: number;
+  currency: string;
+  billingEnabled: boolean;
+  mode: 'stripe_test';
+}
+
+export interface SubscriptionPayment {
+  id: string;
+  userId: string;
+  userEmail?: string | null;
+  userDisplayName?: string | null;
+  plan: SubscriptionPlan;
+  amountCents: number;
+  currency: string;
+  status: 'succeeded' | 'failed' | 'refunded';
+  paymentProvider: string;
+  providerSessionId: string;
+  cardBrand: string;
+  cardLast4: string;
+  periodStart: string;
+  periodEnd: string;
+  createdAt: string;
+}
+
+export interface CancellationQuote {
+  plan: SubscriptionPlan;
+  currency: string;
+  paidAmountCents: number;
+  grossRefundCents: number;
+  cancellationFeeCents: number;
+  refundAmountCents: number;
+  feePercent: number;
+  totalMonths: number;
+  elapsedMonths: number;
+  remainingMonths: number;
+  policy: 'monthly_50' | 'yearly_prorated_10' | 'no_payment';
+  cardBrand: string;
+  cardLast4: string;
+  explanation: string;
+}
+
+export interface AdminUserRecord {
+  id: string;
+  role: UserRole;
+  email: string | null;
+  username: string | null;
+  displayName: string;
+  isBlocked: boolean;
+  blockedReason: string;
+  blockedAt: string | null;
+  subscriptionTier: SubscriptionPlan | null;
+  subscriptionStatus: SubscriptionStatus;
+  subscriptionStartedAt: string | null;
+  subscriptionExpiresAt: string | null;
+  hasActivePremium: boolean;
+  storyCount: number;
+  totalPaidCents: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminStoryRecord extends Story {
+  publishedChapterCount: number;
+  ownerEmail?: string | null;
+  ownerUsername?: string | null;
+  ownerDisplayName?: string | null;
+}
+
+export interface AdminOverview {
+  totalUsers: number;
+  blockedUsers: number;
+  activeSubscribers: number;
+  totalRevenueCents: number;
+  succeededPayments: number;
+  totalStories: number;
+  publishedStories: number;
+  draftStories: number;
+  inactiveStories: number;
+  premiumStories: number;
+  freemiumStories: number;
+  freeStories: number;
+  totalChapters: number;
+  plans: BillingPlans;
+}
+
+export interface PaginatedResult<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export function formatPrice(cents: number, currency = 'USD'): string {
+  const amount = (Number.isFinite(cents) ? cents : 0) / 100;
+  try {
+    return new Intl.NumberFormat(undefined, {
+      style: 'currency',
+      currency: currency.toUpperCase(),
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }).format(amount);
+  } catch {
+    return `$${amount.toFixed(2)}`;
+  }
 }
 
 export interface ReadingProgress {
@@ -62,9 +184,9 @@ export const ACCESS_TIERS: Array<{ id: AccessTier; label: string; description: s
   {
     id: 'freemium',
     label: 'Freemium',
-    description: 'Choose which chapters stay free (min 20%; defaults to first 50%). A single published chapter stays unlocked.',
+    description: 'Choose preview chapters (min 20%); signed-in readers unlock all chapters.',
   },
-  { id: 'premium', label: 'Premium', description: 'Requires reader sign-in to read.' },
+  { id: 'premium', label: 'Premium', description: 'Requires an active Premium subscription to read.' },
 ];
 
 export interface CoverCrop {
@@ -149,6 +271,7 @@ export interface Chapter {
   hasUnpublishedDraft?: boolean;
   isFree?: boolean | null;
   isLocked?: boolean;
+  lockReason?: ChapterLockReason | null;
   viewCount?: number;
   likeCount?: number;
   dislikeCount?: number;
@@ -177,6 +300,7 @@ export interface SavedPrompt {
 
 export interface StoryDetail extends Story {
   chapters: Chapter[];
+  hasPremiumAccess?: boolean;
 }
 
 export type ContinueDestination = 'append' | 'new_chapter';

@@ -251,9 +251,6 @@ export function AuthModal({
                     className="w-full rounded-md border border-slate-300 bg-white px-4 py-3 text-center font-mono text-2xl tracking-[0.45em] text-slate-900 placeholder:text-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:placeholder:text-slate-600"
                     autoFocus
                   />
-                  <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    For this MVP, a random 4-digit code is stored in SQLite (no external email is sent){expiresAt ? ` until ${new Date(expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}. Enter <strong className="font-mono font-semibold text-slate-700 dark:text-slate-200">1111</strong> to sign in right away.
-                  </p>
                 </div>
 
                 <div className="flex items-center gap-2">

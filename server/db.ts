@@ -6,7 +6,12 @@ import { countWords, DEFAULT_COVER_CROP, getFreeChapterCount, getMinFreeChapterC
 import type {
   AccessTier,
   AccountSummary,
+  AdminOverview,
+  AdminStoryRecord,
+  AdminUserRecord,
   AuthUser,
+  BillingPlans,
+  CancellationQuote,
   Chapter,
   ChapterKind,
   ChapterRevision,
@@ -15,6 +20,7 @@ import type {
   GenerationAction,
   OpenRouterModelOption,
   OutlineItem,
+  PaginatedResult,
   ReactionType,
   ReadingProgress,
   SavedPrompt,
@@ -22,6 +28,9 @@ import type {
   StoryDetail,
   StoryLength,
   StoryStatus,
+  SubscriptionPayment,
+  SubscriptionPlan,
+  SubscriptionStatus,
   TargetAudience,
   UserRole,
   WritingStyle,
@@ -267,6 +276,32 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_generation_ratings_model
     ON generation_ratings(model_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS subscription_payments (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    plan TEXT NOT NULL CHECK (plan IN ('monthly', 'yearly')),
+    amount_cents INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    status TEXT NOT NULL CHECK (status IN ('succeeded', 'failed', 'refunded')),
+    payment_provider TEXT NOT NULL DEFAULT 'stripe_test',
+    provider_session_id TEXT NOT NULL,
+    card_brand TEXT NOT NULL DEFAULT 'Visa',
+    card_last4 TEXT NOT NULL DEFAULT '4242',
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_sub_payments_user_created
+    ON subscription_payments(user_id, created_at DESC);
 `);
 
 // Safe migrations: add newer story metadata columns if absent
@@ -300,6 +335,19 @@ if (!userColumns.some((c) => c.name === 'display_name')) {
 if (!userColumns.some((c) => c.name === 'bio')) {
   db.exec("ALTER TABLE users ADD COLUMN bio TEXT NOT NULL DEFAULT '';");
 }
+const ensureUserColumn = (name: string, ddl: string) => {
+  if (!userColumns.some((c) => c.name === name)) {
+    db.exec(`ALTER TABLE users ADD COLUMN ${ddl};`);
+  }
+};
+ensureUserColumn('is_blocked', 'is_blocked INTEGER NOT NULL DEFAULT 0');
+ensureUserColumn('blocked_reason', "blocked_reason TEXT NOT NULL DEFAULT ''");
+ensureUserColumn('blocked_at', 'blocked_at TEXT');
+ensureUserColumn('subscription_tier', 'subscription_tier TEXT');
+ensureUserColumn('subscription_status', "subscription_status TEXT NOT NULL DEFAULT 'none'");
+ensureUserColumn('subscription_started_at', 'subscription_started_at TEXT');
+ensureUserColumn('subscription_expires_at', 'subscription_expires_at TEXT');
+ensureUserColumn('stripe_customer_id', 'stripe_customer_id TEXT');
 
 // Ensure is_published column exists on chapters (existing chapters remain published)
 const chapterColumns = db
@@ -2567,6 +2615,16 @@ interface UserRow {
   display_name?: string | null;
   bio?: string | null;
   password_hash: string | null;
+  is_blocked?: number;
+  blocked_reason?: string | null;
+  blocked_at?: string | null;
+  subscription_tier?: string | null;
+  subscription_status?: string | null;
+  subscription_started_at?: string | null;
+  subscription_expires_at?: string | null;
+  stripe_customer_id?: string | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 function normalizeUserRole(raw: string): UserRole {
@@ -2575,23 +2633,88 @@ function normalizeUserRole(raw: string): UserRole {
   return 'reader';
 }
 
-export function authenticateStaff(username: string, password: string): AuthUser | null {
+function normalizeSubscriptionTier(raw?: string | null): SubscriptionPlan | null {
+  if (raw === 'monthly' || raw === 'yearly') return raw;
+  return null;
+}
+
+function normalizeSubscriptionStatus(
+  raw?: string | null,
+  expiresAt?: string | null
+): SubscriptionStatus {
+  const status =
+    raw === 'active' || raw === 'cancelled' || raw === 'expired' ? raw : 'none';
+  if ((status === 'active' || status === 'cancelled') && expiresAt && expiresAt <= nowIso()) {
+    return 'expired';
+  }
+  return status;
+}
+
+export function userHasActivePremium(
+  role: UserRole,
+  rawStatus?: string | null,
+  expiresAt?: string | null
+): boolean {
+  if (role === 'admin') return true;
+  if (!expiresAt || expiresAt <= nowIso()) return false;
+  return rawStatus === 'active' || rawStatus === 'cancelled';
+}
+
+function mapAuthUser(row: UserRow, expiresAt: string): AuthUser {
+  const role = normalizeUserRole(row.role);
+  const subscriptionTier = normalizeSubscriptionTier(row.subscription_tier);
+  const subscriptionStatus = normalizeSubscriptionStatus(
+    row.subscription_status,
+    row.subscription_expires_at
+  );
+  const hasActivePremium = userHasActivePremium(
+    role,
+    row.subscription_status,
+    row.subscription_expires_at
+  );
+  return {
+    id: row.id,
+    role,
+    email: row.email,
+    username: row.username,
+    displayName:
+      row.display_name ||
+      (role === 'admin' ? 'Admin' : row.username || row.email?.split('@')[0] || 'Reader'),
+    bio: row.bio ?? '',
+    isBlocked: Boolean(row.is_blocked),
+    blockedReason: row.blocked_reason ?? '',
+    subscriptionTier,
+    subscriptionStatus,
+    subscriptionStartedAt: row.subscription_started_at ?? null,
+    subscriptionExpiresAt: row.subscription_expires_at ?? null,
+    hasActivePremium,
+    expiresAt,
+  };
+}
+
+export function getUserByEmail(email: string): UserRow | undefined {
+  return db
+    .prepare('SELECT * FROM users WHERE email = ? LIMIT 1')
+    .get(email.trim().toLowerCase()) as unknown as UserRow | undefined;
+}
+
+export function getUserById(userId: string): UserRow | undefined {
+  return db
+    .prepare('SELECT * FROM users WHERE id = ? LIMIT 1')
+    .get(userId) as unknown as UserRow | undefined;
+}
+
+export function authenticateStaff(
+  username: string,
+  password: string
+): AuthUser | null {
   const cleaned = username.trim().toLowerCase();
   const row = db
     .prepare("SELECT * FROM users WHERE username = ? AND role IN ('admin', 'writer') LIMIT 1")
     .get(cleaned) as unknown as UserRow | undefined;
   if (!row || !row.password_hash) return null;
   if (!verifyPassword(password, row.password_hash)) return null;
-  const role = normalizeUserRole(row.role);
-  return {
-    id: row.id,
-    role,
-    email: row.email,
-    username: row.username,
-    displayName: row.display_name || (role === 'admin' ? 'Admin' : row.username),
-    bio: row.bio ?? '',
-    expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
-  };
+  return mapAuthUser(row, new Date(Date.now() + SESSION_TTL_MS).toISOString());
 }
 
 export function createEmailLoginCode(email: string): { code: string; expiresAt: string } {
@@ -2663,15 +2786,7 @@ export function verifyEmailLoginCode(email: string, enteredCode: string): AuthUs
     };
   }
 
-  const role = normalizeUserRole(userRow.role);
-  return {
-    id: userRow.id,
-    role,
-    email: userRow.email,
-    username: userRow.username,
-    displayName: userRow.display_name || userRow.email?.split('@')[0] || 'Reader',
-    expiresAt: new Date(Date.now() + SESSION_TTL_MS).toISOString(),
-  };
+  return mapAuthUser(userRow, new Date(Date.now() + SESSION_TTL_MS).toISOString());
 }
 
 export function createSession(userId: string): { token: string; expiresAt: string } {
@@ -2698,35 +2813,21 @@ export function getSessionUser(rawToken: string | undefined | null): AuthUser | 
 
   const row = db
     .prepare(`
-      SELECT u.id, u.role, u.email, u.username, u.display_name, u.bio, s.expires_at
+      SELECT
+        u.id, u.role, u.email, u.username, u.display_name, u.bio,
+        u.is_blocked, u.blocked_reason, u.blocked_at,
+        u.subscription_tier, u.subscription_status, u.subscription_started_at, u.subscription_expires_at,
+        u.stripe_customer_id,
+        s.expires_at
       FROM sessions s
       JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ? AND s.expires_at > ?
       LIMIT 1
     `)
-    .get(tokenHash, now) as unknown as
-    | {
-        id: string;
-        role: string;
-        email: string | null;
-        username: string | null;
-        display_name?: string | null;
-        bio?: string | null;
-        expires_at: string;
-      }
-    | undefined;
+    .get(tokenHash, now) as unknown as (UserRow & { expires_at: string }) | undefined;
 
-  if (!row) return null;
-  const role = normalizeUserRole(row.role);
-  return {
-    id: row.id,
-    role,
-    email: row.email,
-    username: row.username,
-    displayName: row.display_name || (role === 'admin' ? 'Admin' : row.username || row.email?.split('@')[0] || 'Reader'),
-    bio: row.bio ?? '',
-    expiresAt: row.expires_at,
-  };
+  if (!row || row.is_blocked) return null;
+  return mapAuthUser({ ...row, password_hash: null }, row.expires_at);
 }
 
 export function deleteSession(rawToken: string | undefined | null): void {
@@ -3229,5 +3330,815 @@ export function getAccountSummary(user: AuthUser, actorKey?: string | null): Acc
     stories,
   };
 }
+
+// ---------- Billing, Pricing & Admin Management ----------
+
+const DEFAULT_BILLING_SETTINGS: Record<string, string> = {
+  premium_monthly_price_cents: '1999',
+  premium_yearly_price_cents: '19999',
+  premium_currency: 'USD',
+  premium_billing_enabled: '1',
+};
+
+function ensureDefaultBillingSettings(): void {
+  const ts = nowIso();
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO app_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+  `);
+  for (const [key, value] of Object.entries(DEFAULT_BILLING_SETTINGS)) {
+    stmt.run(key, value, ts);
+  }
+}
+
+ensureDefaultBillingSettings();
+
+export function getBillingPlans(): BillingPlans {
+  const rows = db
+    .prepare('SELECT key, value FROM app_settings WHERE key LIKE ?')
+    .all('premium_%') as unknown as Array<{ key: string; value: string }>;
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const monthly = Number(map.get('premium_monthly_price_cents') ?? '1999');
+  const yearly = Number(map.get('premium_yearly_price_cents') ?? '19999');
+  const currency = (map.get('premium_currency') ?? 'USD').toUpperCase();
+  const billingEnabled = (map.get('premium_billing_enabled') ?? '1') !== '0';
+
+  return {
+    monthlyPriceCents: Number.isFinite(monthly) && monthly >= 0 ? Math.round(monthly) : 1999,
+    yearlyPriceCents: Number.isFinite(yearly) && yearly >= 0 ? Math.round(yearly) : 19999,
+    currency: ['USD', 'INR', 'EUR', 'GBP'].includes(currency) ? currency : 'USD',
+    billingEnabled,
+    mode: 'stripe_test',
+  };
+}
+
+export function updateBillingPlans(patch: {
+  monthlyPriceCents?: number;
+  yearlyPriceCents?: number;
+  currency?: string;
+  billingEnabled?: boolean;
+}): BillingPlans {
+  return runInTransaction(() => {
+    const ts = nowIso();
+    const upsert = db.prepare(`
+      INSERT INTO app_settings (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `);
+    if (patch.monthlyPriceCents !== undefined) {
+      upsert.run('premium_monthly_price_cents', String(Math.round(patch.monthlyPriceCents)), ts);
+    }
+    if (patch.yearlyPriceCents !== undefined) {
+      upsert.run('premium_yearly_price_cents', String(Math.round(patch.yearlyPriceCents)), ts);
+    }
+    if (patch.currency !== undefined) {
+      upsert.run('premium_currency', patch.currency.toUpperCase(), ts);
+    }
+    if (patch.billingEnabled !== undefined) {
+      upsert.run('premium_billing_enabled', patch.billingEnabled ? '1' : '0', ts);
+    }
+    return getBillingPlans();
+  });
+}
+
+interface PaymentRow {
+  id: string;
+  user_id: string;
+  user_email?: string | null;
+  user_display_name?: string | null;
+  plan: string;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  payment_provider: string;
+  provider_session_id: string;
+  card_brand: string;
+  card_last4: string;
+  period_start: string;
+  period_end: string;
+  created_at: string;
+}
+
+function mapPayment(row: PaymentRow): SubscriptionPayment {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    userEmail: row.user_email ?? null,
+    userDisplayName: row.user_display_name ?? null,
+    plan: row.plan === 'yearly' ? 'yearly' : 'monthly',
+    amountCents: Number(row.amount_cents),
+    currency: row.currency,
+    status: row.status === 'failed' ? 'failed' : row.status === 'refunded' ? 'refunded' : 'succeeded',
+    paymentProvider: row.payment_provider,
+    providerSessionId: row.provider_session_id,
+    cardBrand: row.card_brand,
+    cardLast4: row.card_last4,
+    periodStart: row.period_start,
+    periodEnd: row.period_end,
+    createdAt: row.created_at,
+  };
+}
+
+export function listUserPayments(userId: string, limit = 10): SubscriptionPayment[] {
+  const rows = db
+    .prepare(`
+      SELECT sp.*, u.email AS user_email, u.display_name AS user_display_name
+      FROM subscription_payments sp
+      LEFT JOIN users u ON u.id = sp.user_id
+      WHERE sp.user_id = ?
+      ORDER BY sp.created_at DESC
+      LIMIT ?
+    `)
+    .all(userId, limit) as unknown as PaymentRow[];
+  return rows.map(mapPayment);
+}
+
+export function recordTestSubscriptionCheckout(params: {
+  userId: string;
+  plan: SubscriptionPlan;
+  cardBrand: string;
+  cardLast4: string;
+  succeed: boolean;
+  sessionExpiresAt: string;
+}): { user: AuthUser; payment: SubscriptionPayment } | null {
+  return runInTransaction(() => {
+    const userRow = getUserById(params.userId);
+    if (!userRow) return null;
+
+    const plans = getBillingPlans();
+    const amountCents =
+      params.plan === 'yearly' ? plans.yearlyPriceCents : plans.monthlyPriceCents;
+    const now = new Date();
+    const nowStr = now.toISOString();
+    const existingExpiryMs =
+      userRow.subscription_expires_at && userRow.subscription_expires_at > nowStr
+        ? new Date(userRow.subscription_expires_at).getTime()
+        : now.getTime();
+    const days = params.plan === 'yearly' ? 365 : 30;
+    const periodStart = new Date(existingExpiryMs).toISOString();
+    const periodEnd = new Date(existingExpiryMs + days * 24 * 60 * 60 * 1000).toISOString();
+    const paymentId = `pay_${crypto.randomUUID().slice(0, 12)}`;
+    const sessionId = `cs_test_${crypto.randomBytes(10).toString('hex')}`;
+    const customerId =
+      userRow.stripe_customer_id || `cus_test_${crypto.randomBytes(8).toString('hex')}`;
+
+    db.prepare(`
+      INSERT INTO subscription_payments (
+        id, user_id, plan, amount_cents, currency, status,
+        payment_provider, provider_session_id, card_brand, card_last4,
+        period_start, period_end, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'stripe_test', ?, ?, ?, ?, ?, ?)
+    `).run(
+      paymentId,
+      params.userId,
+      params.plan,
+      amountCents,
+      plans.currency,
+      params.succeed ? 'succeeded' : 'failed',
+      sessionId,
+      params.cardBrand,
+      params.cardLast4,
+      params.succeed ? periodStart : nowStr,
+      params.succeed ? periodEnd : nowStr,
+      nowStr
+    );
+
+    if (params.succeed) {
+      db.prepare(`
+        UPDATE users SET
+          subscription_tier = ?,
+          subscription_status = 'active',
+          subscription_started_at = ?,
+          subscription_expires_at = ?,
+          stripe_customer_id = ?,
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        params.plan,
+        userRow.subscription_started_at && userRow.subscription_expires_at && userRow.subscription_expires_at > nowStr
+          ? userRow.subscription_started_at
+          : nowStr,
+        periodEnd,
+        customerId,
+        nowStr,
+        params.userId
+      );
+    }
+
+    const updatedUser = getUserById(params.userId)!;
+    const paymentRow = db
+      .prepare(`
+        SELECT sp.*, u.email AS user_email, u.display_name AS user_display_name
+        FROM subscription_payments sp
+        LEFT JOIN users u ON u.id = sp.user_id
+        WHERE sp.id = ?
+      `)
+      .get(paymentId) as unknown as PaymentRow;
+
+    return {
+      user: mapAuthUser(updatedUser, params.sessionExpiresAt),
+      payment: mapPayment(paymentRow),
+    };
+  });
+}
+
+function buildCancellationQuote(
+  userRow: UserRow,
+  now: Date = new Date()
+): CancellationQuote | null {
+  const role = normalizeUserRole(userRow.role);
+  if (role === 'admin') return null;
+  if (!userHasActivePremium(role, userRow.subscription_status, userRow.subscription_expires_at)) {
+    return null;
+  }
+  const plan: SubscriptionPlan = userRow.subscription_tier === 'yearly' ? 'yearly' : 'monthly';
+  const latestPayment = db
+    .prepare(`
+      SELECT * FROM subscription_payments
+      WHERE user_id = ? AND status = 'succeeded'
+      ORDER BY created_at DESC
+      LIMIT 1
+    `)
+    .get(userRow.id) as unknown as PaymentRow | undefined;
+
+  const plans = getBillingPlans();
+  if (!latestPayment) {
+    return {
+      plan,
+      currency: plans.currency,
+      paidAmountCents: 0,
+      grossRefundCents: 0,
+      cancellationFeeCents: 0,
+      refundAmountCents: 0,
+      feePercent: 0,
+      totalMonths: plan === 'yearly' ? 12 : 1,
+      elapsedMonths: 0,
+      remainingMonths: 0,
+      policy: 'no_payment',
+      cardBrand: '—',
+      cardLast4: '—',
+      explanation: 'No paid charge is on file for this plan (for example, an admin-granted plan). Cancelling ends Premium access immediately with no refund.',
+    };
+  }
+
+  const paidAmountCents = Number(latestPayment.amount_cents);
+  const currency = latestPayment.currency || plans.currency;
+
+  if (plan === 'monthly') {
+    const refundAmountCents = Math.round(paidAmountCents * 0.5);
+    const cancellationFeeCents = Math.max(0, paidAmountCents - refundAmountCents);
+    return {
+      plan,
+      currency,
+      paidAmountCents,
+      grossRefundCents: paidAmountCents,
+      cancellationFeeCents,
+      refundAmountCents,
+      feePercent: 50,
+      totalMonths: 1,
+      elapsedMonths: 0,
+      remainingMonths: 1,
+      policy: 'monthly_50',
+      cardBrand: latestPayment.card_brand,
+      cardLast4: latestPayment.card_last4,
+      explanation: 'Cancelling a monthly plan refunds 50% of your plan payment and retains 50%.',
+    };
+  }
+
+  const startedIso = userRow.subscription_started_at || latestPayment.period_start || latestPayment.created_at;
+  const startedMs = new Date(startedIso).getTime();
+  const daysElapsed = Number.isFinite(startedMs)
+    ? Math.max(0, (now.getTime() - startedMs) / (1000 * 60 * 60 * 24))
+    : 0;
+  const elapsedMonths = Math.min(12, Math.max(0, Math.floor(daysElapsed / (365 / 12))));
+  const remainingMonths = Math.max(0, 12 - elapsedMonths);
+
+  if (remainingMonths === 0) {
+    return {
+      plan,
+      currency,
+      paidAmountCents,
+      grossRefundCents: 0,
+      cancellationFeeCents: 0,
+      refundAmountCents: 0,
+      feePercent: 10,
+      totalMonths: 12,
+      elapsedMonths,
+      remainingMonths: 0,
+      policy: 'yearly_prorated_10',
+      cardBrand: latestPayment.card_brand,
+      cardLast4: latestPayment.card_last4,
+      explanation: 'No full months remain in your yearly billing cycle, so no refund is due.',
+    };
+  }
+
+  const paidMajor = paidAmountCents / 100;
+  const grossMajor = Math.round((paidMajor * remainingMonths) / 12);
+  const feeMajor = Math.round(grossMajor * 0.1);
+  const netMajor = Math.max(0, Math.round(grossMajor - feeMajor));
+
+  return {
+    plan,
+    currency,
+    paidAmountCents,
+    grossRefundCents: grossMajor * 100,
+    cancellationFeeCents: feeMajor * 100,
+    refundAmountCents: netMajor * 100,
+    feePercent: 10,
+    totalMonths: 12,
+    elapsedMonths,
+    remainingMonths,
+    policy: 'yearly_prorated_10',
+    cardBrand: latestPayment.card_brand,
+    cardLast4: latestPayment.card_last4,
+    explanation: `Cancelling a yearly plan refunds the remaining ${remainingMonths} month${remainingMonths === 1 ? '' : 's'} minus a 10% cancellation charge (rounded to the nearest whole unit).`,
+  };
+}
+
+export function getCancellationQuote(userId: string): CancellationQuote | null {
+  const row = getUserById(userId);
+  if (!row) return null;
+  return buildCancellationQuote(row);
+}
+
+export function cancelUserSubscription(
+  userId: string,
+  sessionExpiresAt: string
+): {
+  user: AuthUser;
+  refundPayment: SubscriptionPayment | null;
+  quote: CancellationQuote | null;
+} | null {
+  return runInTransaction(() => {
+    const row = getUserById(userId);
+    if (!row) return null;
+    const now = new Date();
+    const ts = now.toISOString();
+    const quote = buildCancellationQuote(row, now);
+
+    let refundPayment: SubscriptionPayment | null = null;
+    if (quote && quote.refundAmountCents > 0 && quote.policy !== 'no_payment') {
+      const paymentId = `pay_${crypto.randomUUID().slice(0, 12)}`;
+      const refundId = `re_test_${crypto.randomBytes(10).toString('hex')}`;
+      db.prepare(`
+        INSERT INTO subscription_payments (
+          id, user_id, plan, amount_cents, currency, status,
+          payment_provider, provider_session_id, card_brand, card_last4,
+          period_start, period_end, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'refunded', 'stripe_test', ?, ?, ?, ?, ?, ?)
+      `).run(
+        paymentId,
+        userId,
+        quote.plan,
+        quote.refundAmountCents,
+        quote.currency,
+        refundId,
+        quote.cardBrand,
+        quote.cardLast4,
+        ts,
+        row.subscription_expires_at || ts,
+        ts
+      );
+      const inserted = db
+        .prepare(`
+          SELECT sp.*, u.email AS user_email, u.display_name AS user_display_name
+          FROM subscription_payments sp
+          LEFT JOIN users u ON u.id = sp.user_id
+          WHERE sp.id = ?
+        `)
+        .get(paymentId) as unknown as PaymentRow;
+      refundPayment = mapPayment(inserted);
+    }
+
+    db.prepare(`
+      UPDATE users SET
+        subscription_status = 'cancelled',
+        subscription_expires_at = ?,
+        updated_at = ?
+      WHERE id = ?
+    `).run(ts, ts, userId);
+
+    const updated = getUserById(userId)!;
+    return {
+      user: mapAuthUser(updated, sessionExpiresAt),
+      refundPayment,
+      quote,
+    };
+  });
+}
+
+export function getAdminOverview(): AdminOverview {
+  const ts = nowIso();
+  const userStats = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total_users,
+        SUM(CASE WHEN is_blocked = 1 THEN 1 ELSE 0 END) AS blocked_users,
+        SUM(CASE WHEN subscription_status IN ('active', 'cancelled') AND subscription_expires_at > ? THEN 1 ELSE 0 END) AS active_subscribers
+      FROM users
+    `)
+    .get(ts) as unknown as {
+    total_users: number;
+    blocked_users: number | null;
+    active_subscribers: number | null;
+  };
+
+  const payStats = db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'succeeded' THEN amount_cents WHEN status = 'refunded' THEN -amount_cents ELSE 0 END), 0) AS total_revenue_cents,
+        SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded_payments
+      FROM subscription_payments
+    `)
+    .get() as unknown as {
+    total_revenue_cents: number;
+    succeeded_payments: number | null;
+  };
+
+  const storyStats = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total_stories,
+        SUM(CASE WHEN status = 'published' THEN 1 ELSE 0 END) AS published_stories,
+        SUM(CASE WHEN status = 'draft' THEN 1 ELSE 0 END) AS draft_stories,
+        SUM(CASE WHEN status = 'inactive' THEN 1 ELSE 0 END) AS inactive_stories,
+        SUM(CASE WHEN access_tier = 'premium' THEN 1 ELSE 0 END) AS premium_stories,
+        SUM(CASE WHEN access_tier = 'freemium' THEN 1 ELSE 0 END) AS freemium_stories,
+        SUM(CASE WHEN access_tier = 'free' THEN 1 ELSE 0 END) AS free_stories
+      FROM stories
+    `)
+    .get() as unknown as {
+    total_stories: number;
+    published_stories: number | null;
+    draft_stories: number | null;
+    inactive_stories: number | null;
+    premium_stories: number | null;
+    freemium_stories: number | null;
+    free_stories: number | null;
+  };
+
+  const chapterCount = (
+    db.prepare('SELECT COUNT(*) AS cnt FROM chapters').get() as unknown as { cnt: number }
+  ).cnt;
+
+  return {
+    totalUsers: Number(userStats.total_users ?? 0),
+    blockedUsers: Number(userStats.blocked_users ?? 0),
+    activeSubscribers: Number(userStats.active_subscribers ?? 0),
+    totalRevenueCents: Number(payStats.total_revenue_cents ?? 0),
+    succeededPayments: Number(payStats.succeeded_payments ?? 0),
+    totalStories: Number(storyStats.total_stories ?? 0),
+    publishedStories: Number(storyStats.published_stories ?? 0),
+    draftStories: Number(storyStats.draft_stories ?? 0),
+    inactiveStories: Number(storyStats.inactive_stories ?? 0),
+    premiumStories: Number(storyStats.premium_stories ?? 0),
+    freemiumStories: Number(storyStats.freemium_stories ?? 0),
+    freeStories: Number(storyStats.free_stories ?? 0),
+    totalChapters: Number(chapterCount ?? 0),
+    plans: getBillingPlans(),
+  };
+}
+
+export function listAdminUsers(params: {
+  search?: string;
+  role?: string;
+  status?: string;
+  page?: number;
+  pageSize?: number;
+}): PaginatedResult<AdminUserRecord> {
+  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const pageSize = Math.min(50, Math.max(5, Math.floor(params.pageSize ?? 10)));
+  const conditions: string[] = [];
+  const args: Array<string | number> = [];
+  const ts = nowIso();
+
+  if (params.search?.trim()) {
+    const like = `%${params.search.trim().toLowerCase()}%`;
+    conditions.push(
+      '(LOWER(COALESCE(u.email, \'\')) LIKE ? OR LOWER(COALESCE(u.username, \'\')) LIKE ? OR LOWER(COALESCE(u.display_name, \'\')) LIKE ?)'
+    );
+    args.push(like, like, like);
+  }
+  if (params.role && ['admin', 'writer', 'reader'].includes(params.role)) {
+    conditions.push('u.role = ?');
+    args.push(params.role);
+  }
+  if (params.status === 'blocked') {
+    conditions.push('u.is_blocked = 1');
+  } else if (params.status === 'active') {
+    conditions.push('u.is_blocked = 0');
+  } else if (params.status === 'subscribed') {
+    conditions.push("u.subscription_status IN ('active', 'cancelled') AND u.subscription_expires_at > ?");
+    args.push(ts);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const total = Number(
+    (
+      db.prepare(`SELECT COUNT(*) AS cnt FROM users u ${where}`).get(...args) as unknown as {
+        cnt: number;
+      }
+    ).cnt
+  );
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * pageSize;
+
+  const rows = db
+    .prepare(`
+      SELECT
+        u.*,
+        (SELECT COUNT(*) FROM stories s WHERE s.owner_id = u.id) AS story_count,
+        COALESCE((SELECT SUM(CASE WHEN sp.status = 'succeeded' THEN sp.amount_cents WHEN sp.status = 'refunded' THEN -sp.amount_cents ELSE 0 END) FROM subscription_payments sp WHERE sp.user_id = u.id), 0) AS total_paid_cents
+      FROM users u
+      ${where}
+      ORDER BY u.created_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...args, pageSize, offset) as unknown as Array<
+    UserRow & { story_count: number; total_paid_cents: number }
+  >;
+
+  return {
+    items: rows.map((row) => {
+      const role = normalizeUserRole(row.role);
+      return {
+        id: row.id,
+        role,
+        email: row.email,
+        username: row.username,
+        displayName:
+          row.display_name ||
+          (role === 'admin' ? 'Admin' : row.username || row.email?.split('@')[0] || 'Reader'),
+        isBlocked: Boolean(row.is_blocked),
+        blockedReason: row.blocked_reason ?? '',
+        blockedAt: row.blocked_at ?? null,
+        subscriptionTier: normalizeSubscriptionTier(row.subscription_tier),
+        subscriptionStatus: normalizeSubscriptionStatus(
+          row.subscription_status,
+          row.subscription_expires_at
+        ),
+        subscriptionStartedAt: row.subscription_started_at ?? null,
+        subscriptionExpiresAt: row.subscription_expires_at ?? null,
+        hasActivePremium: userHasActivePremium(
+          role,
+          row.subscription_status,
+          row.subscription_expires_at
+        ),
+        storyCount: Number(row.story_count ?? 0),
+        totalPaidCents: Number(row.total_paid_cents ?? 0),
+        createdAt: row.created_at ?? '',
+        updatedAt: row.updated_at ?? '',
+      };
+    }),
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+  };
+}
+
+export function updateAdminUser(
+  userId: string,
+  patch: {
+    isBlocked?: boolean;
+    blockedReason?: string;
+    role?: UserRole;
+    subscriptionAction?: 'grant_monthly' | 'grant_yearly' | 'revoke';
+  }
+): AdminUserRecord | null {
+  return runInTransaction(() => {
+    const existing = getUserById(userId);
+    if (!existing) return null;
+    const ts = nowIso();
+
+    if (patch.isBlocked !== undefined) {
+      db.prepare(`
+        UPDATE users SET
+          is_blocked = ?,
+          blocked_reason = ?,
+          blocked_at = ?,
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        patch.isBlocked ? 1 : 0,
+        patch.isBlocked ? (patch.blockedReason ?? '').trim() : '',
+        patch.isBlocked ? ts : null,
+        ts,
+        userId
+      );
+      if (patch.isBlocked) {
+        db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+      }
+    }
+
+    if (patch.role !== undefined) {
+      db.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?').run(
+        patch.role,
+        ts,
+        userId
+      );
+    }
+
+    if (patch.subscriptionAction === 'revoke') {
+      db.prepare(`
+        UPDATE users SET
+          subscription_status = 'none',
+          subscription_tier = NULL,
+          subscription_expires_at = NULL,
+          updated_at = ?
+        WHERE id = ?
+      `).run(ts, userId);
+    } else if (
+      patch.subscriptionAction === 'grant_monthly' ||
+      patch.subscriptionAction === 'grant_yearly'
+    ) {
+      const plan: SubscriptionPlan =
+        patch.subscriptionAction === 'grant_yearly' ? 'yearly' : 'monthly';
+      const days = plan === 'yearly' ? 365 : 30;
+      const baseMs =
+        existing.subscription_expires_at && existing.subscription_expires_at > ts
+          ? new Date(existing.subscription_expires_at).getTime()
+          : Date.now();
+      const expiry = new Date(baseMs + days * 24 * 60 * 60 * 1000).toISOString();
+      db.prepare(`
+        UPDATE users SET
+          subscription_tier = ?,
+          subscription_status = 'active',
+          subscription_started_at = COALESCE(subscription_started_at, ?),
+          subscription_expires_at = ?,
+          updated_at = ?
+        WHERE id = ?
+      `).run(plan, ts, expiry, ts, userId);
+    }
+
+    const row = db
+      .prepare(`
+        SELECT
+          u.*,
+          (SELECT COUNT(*) FROM stories s WHERE s.owner_id = u.id) AS story_count,
+          COALESCE((SELECT SUM(CASE WHEN sp.status = 'succeeded' THEN sp.amount_cents WHEN sp.status = 'refunded' THEN -sp.amount_cents ELSE 0 END) FROM subscription_payments sp WHERE sp.user_id = u.id), 0) AS total_paid_cents
+        FROM users u
+        WHERE u.id = ?
+      `)
+      .get(userId) as unknown as UserRow & { story_count: number; total_paid_cents: number };
+    const role = normalizeUserRole(row.role);
+    return {
+      id: row.id,
+      role,
+      email: row.email,
+      username: row.username,
+      displayName:
+        row.display_name ||
+        (role === 'admin' ? 'Admin' : row.username || row.email?.split('@')[0] || 'Reader'),
+      isBlocked: Boolean(row.is_blocked),
+      blockedReason: row.blocked_reason ?? '',
+      blockedAt: row.blocked_at ?? null,
+      subscriptionTier: normalizeSubscriptionTier(row.subscription_tier),
+      subscriptionStatus: normalizeSubscriptionStatus(
+        row.subscription_status,
+        row.subscription_expires_at
+      ),
+      subscriptionStartedAt: row.subscription_started_at ?? null,
+      subscriptionExpiresAt: row.subscription_expires_at ?? null,
+      hasActivePremium: userHasActivePremium(
+        role,
+        row.subscription_status,
+        row.subscription_expires_at
+      ),
+      storyCount: Number(row.story_count ?? 0),
+      totalPaidCents: Number(row.total_paid_cents ?? 0),
+      createdAt: row.created_at ?? '',
+      updatedAt: row.updated_at ?? '',
+    };
+  });
+}
+
+export function countAdmins(): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND is_blocked = 0")
+    .get() as unknown as { cnt: number };
+  return Number(row?.cnt ?? 0);
+}
+
+export function listAdminStories(params: {
+  search?: string;
+  status?: string;
+  accessTier?: string;
+  page?: number;
+  pageSize?: number;
+}): PaginatedResult<AdminStoryRecord> {
+  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const pageSize = Math.min(50, Math.max(5, Math.floor(params.pageSize ?? 10)));
+  const conditions: string[] = [];
+  const args: Array<string | number> = [];
+
+  if (params.search?.trim()) {
+    const like = `%${params.search.trim().toLowerCase()}%`;
+    conditions.push(
+      '(LOWER(s.title) LIKE ? OR LOWER(COALESCE(s.author_name, \'\')) LIKE ? OR LOWER(COALESCE(s.genre, \'\')) LIKE ? OR LOWER(COALESCE(u.email, \'\')) LIKE ? OR LOWER(COALESCE(u.username, \'\')) LIKE ?)'
+    );
+    args.push(like, like, like, like, like);
+  }
+  if (params.status && ['published', 'draft', 'inactive'].includes(params.status)) {
+    conditions.push('s.status = ?');
+    args.push(params.status);
+  }
+  if (params.accessTier && ['free', 'freemium', 'premium'].includes(params.accessTier)) {
+    conditions.push('s.access_tier = ?');
+    args.push(params.accessTier);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const total = Number(
+    (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM stories s LEFT JOIN users u ON u.id = s.owner_id ${where}`)
+        .get(...args) as unknown as { cnt: number }
+    ).cnt
+  );
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * pageSize;
+
+  const rows = db
+    .prepare(`
+      SELECT
+        s.*,
+        (SELECT COUNT(*) FROM chapters ch WHERE ch.story_id = s.id) AS chapter_count,
+        (SELECT COUNT(*) FROM chapters ch WHERE ch.story_id = s.id AND ch.is_published = 1) AS published_chapter_count,
+        COALESCE((SELECT SUM(ch.word_count) FROM chapters ch WHERE ch.story_id = s.id), 0) AS total_words,
+        (SELECT COUNT(*) FROM story_views sv WHERE sv.story_id = s.id) AS view_count,
+        (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'like') AS like_count,
+        (SELECT COUNT(*) FROM story_reactions sr WHERE sr.story_id = s.id AND sr.reaction = 'dislike') AS dislike_count,
+        u.email AS owner_email,
+        u.username AS owner_username,
+        u.display_name AS owner_display_name
+      FROM stories s
+      LEFT JOIN users u ON u.id = s.owner_id
+      ${where}
+      ORDER BY s.updated_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...args, pageSize, offset) as unknown as Array<
+    StoryRow & {
+      published_chapter_count: number;
+      owner_email?: string | null;
+      owner_username?: string | null;
+      owner_display_name?: string | null;
+    }
+  >;
+
+  return {
+    items: rows.map((row) => ({
+      ...mapStory(row),
+      publishedChapterCount: Number(row.published_chapter_count ?? 0),
+      ownerEmail: row.owner_email ?? null,
+      ownerUsername: row.owner_username ?? null,
+      ownerDisplayName: row.owner_display_name ?? null,
+    })),
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+  };
+}
+
+export function listAdminPayments(params: {
+  page?: number;
+  pageSize?: number;
+}): PaginatedResult<SubscriptionPayment> {
+  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const pageSize = Math.min(50, Math.max(5, Math.floor(params.pageSize ?? 10)));
+  const total = Number(
+    (
+      db.prepare('SELECT COUNT(*) AS cnt FROM subscription_payments').get() as unknown as {
+        cnt: number;
+      }
+    ).cnt
+  );
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * pageSize;
+
+  const rows = db
+    .prepare(`
+      SELECT sp.*, u.email AS user_email, u.display_name AS user_display_name
+      FROM subscription_payments sp
+      LEFT JOIN users u ON u.id = sp.user_id
+      ORDER BY sp.created_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(pageSize, offset) as unknown as PaymentRow[];
+
+  return {
+    items: rows.map(mapPayment),
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+  };
+}
+
 
 
