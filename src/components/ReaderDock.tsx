@@ -111,7 +111,7 @@ export function ReaderDock({
       : 0;
 
   return (
-    <div className="relative border-t border-slate-200 bg-slate-50/80 dark:border-slate-800 dark:bg-[#0B0F14]/90">
+    <div className="relative border-t border-slate-200 bg-slate-50/80 dark:border-[#3D4F58] dark:bg-[#001E2B]/95">
       <div className="flex min-h-[44px] flex-wrap items-center justify-center gap-1.5 px-4 py-1.5 sm:gap-2">
         {/* Chapter Quick Nav */}
         <div className="flex items-center gap-0.5" aria-label="Chapter navigation">

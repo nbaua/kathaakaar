@@ -243,7 +243,7 @@ export function TopControlBar({
 
       {/* Streamlined Editor Top Strip (single home for Options, Outline, Export & Prompt bar) */}
       {activeStory && view === 'editor' && canEditActiveStory && (
-        <div className="border-t border-slate-200 bg-slate-50/75 dark:border-slate-800 dark:bg-[#0B0F14]/80">
+        <div className="border-t border-slate-200 bg-slate-50/75 dark:border-[#3D4F58] dark:bg-[#001E2B]/95">
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2 lg:px-6">
             <div className="flex min-w-0 items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
               <span className="truncate font-medium text-slate-900 dark:text-slate-100">

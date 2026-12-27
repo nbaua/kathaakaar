@@ -693,7 +693,7 @@ export function OutlineDrawer({
         </div>
 
         {/* Action Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-6 py-3 dark:border-slate-800 dark:bg-[#0B0F14]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-6 py-3 dark:border-[#3D4F58] dark:bg-[#001E2B]">
           <div className="flex items-center gap-2">
             <label htmlFor="outline-count" className="text-xs font-medium text-slate-600 dark:text-slate-300">
               Chapters

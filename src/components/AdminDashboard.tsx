@@ -648,7 +648,7 @@ export function AdminDashboard({
                     </div>
                     <div className="p-5">
                       <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Test Checkout Revenue
+                        Checkout Revenue
                       </p>
                       <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
                         {formatPrice(overview.totalRevenueCents, overview.plans.currency)}
@@ -718,7 +718,6 @@ export function AdminDashboard({
                           <span className="font-medium text-slate-800 dark:text-slate-200">
                             {overview.plans.billingEnabled ? 'enabled' : 'paused'}
                           </span>{' '}
-                          in Stripe test mode.
                         </p>
                       </div>
                       <div className="mt-4 space-y-2">
@@ -1257,7 +1256,7 @@ export function AdminDashboard({
                 Premium Subscription Pricing
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Changes take effect immediately on the reader paywall and inside the Stripe test checkout flow.
+                Changes take effect immediately on the reader paywall and inside the Stripe checkout flow.
                 Amounts are always validated and billed from these server-side settings.
               </p>
 
@@ -1372,7 +1371,7 @@ export function AdminDashboard({
                         Enable Premium checkout
                       </span>
                       <span className="mt-0.5 block text-slate-500 dark:text-slate-400">
-                        When unchecked, new test checkouts are temporarily paused while existing active subscribers retain access.
+                        When unchecked, new checkouts are temporarily paused while existing active subscribers retain access.
                       </span>
                     </span>
                   </label>
@@ -1404,7 +1403,7 @@ export function AdminDashboard({
                   Subscription Payment Ledger
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Stripe test mode records only card brand and last four digits — raw card numbers and CVC are never stored.
+                  Stripe records only card brand and last four digits — raw card numbers and CVC are never stored.
                 </p>
               </div>
 

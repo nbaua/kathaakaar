@@ -95,7 +95,7 @@ export function AccountProfileModal({
       if (res.refundPayment) {
         setPayments((prev) => [res.refundPayment!, ...prev]);
         setSavedNotice(
-          `Subscription cancelled. A test refund of ${formatPrice(
+          `Subscription cancelled. A refund of ${formatPrice(
             res.refundPayment.amountCents,
             res.refundPayment.currency
           )} has been recorded and Premium access has ended.`

@@ -123,6 +123,21 @@ export function ReaderView({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  useEffect(() => {
+    const preventReaderClipboardShortcuts = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if (
+        event.key === 'PrintScreen' ||
+        ((event.ctrlKey || event.metaKey) && ['a', 'c', 'p', 's', 'u'].includes(key))
+      ) {
+        event.preventDefault();
+      }
+    };
+
+    document.addEventListener('keydown', preventReaderClipboardShortcuts, true);
+    return () => document.removeEventListener('keydown', preventReaderClipboardShortcuts, true);
+  }, []);
+
   const readingMinutes = Math.max(1, Math.round(chapter.wordCount / 220));
   const proseClasses = [
     FONT_SIZE_CLASSES[prefs.fontScale] ?? FONT_SIZE_CLASSES[100],
@@ -146,14 +161,14 @@ export function ReaderView({
       ? 'bg-[#EFE7D6] dark:bg-[#14110E]'
       : prefs.paperTone === 'ink'
       ? 'bg-[#121210]'
-      : 'bg-[#F8F9FA] dark:bg-[#0B0F14]';
+      : 'bg-white dark:bg-[#001E2B]';
 
   const sheetBg =
     prefs.paperTone === 'sepia'
       ? 'border-[#DFD2BA] bg-[#F8F2E4] dark:border-[#322920] dark:bg-[#1C1814]'
       : prefs.paperTone === 'ink'
       ? 'border-[#2E2D28] bg-[#191916] text-[#E5E0D5]'
-      : 'border-slate-200/80 bg-white dark:border-slate-800 dark:bg-[#11161D]';
+      : 'border-slate-200/80 bg-white dark:border-[#3D4F58] dark:bg-[#112733]';
 
   const isInk = prefs.paperTone === 'ink';
 
@@ -180,12 +195,16 @@ export function ReaderView({
       <article
         ref={scrollRef}
         onScroll={handleScroll}
+        onContextMenu={(event) => event.preventDefault()}
+        onCopy={(event) => event.preventDefault()}
+        onCut={(event) => event.preventDefault()}
+        onDragStart={(event) => event.preventDefault()}
         onMouseMove={(e) => {
           if (!prefs.focusRuler) return;
           setRulerY(e.clientY);
         }}
         onMouseLeave={() => setRulerY(null)}
-        className="studio-scroll min-h-0 flex-1 overflow-y-auto px-5 py-10 sm:px-8 lg:px-12 lg:py-12"
+        className="studio-scroll min-h-0 flex-1 overflow-y-auto px-5 py-10 select-none sm:px-8 lg:px-12 lg:py-12"
       >
         <div
           className={`mx-auto ${MEASURE_CLASSES[prefs.measure]} rounded-xl border px-7 py-10 transition-colors sm:px-12 sm:py-14 ${sheetBg}`}

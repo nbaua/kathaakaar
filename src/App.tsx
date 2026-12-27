@@ -459,6 +459,13 @@ export default function App() {
 
   const handleReactToStory = async (reaction: ReactionType) => {
     if (!activeStory || reactingStory) return;
+    if (activeStory.accessTier !== 'free' && !user) {
+      setAuthModal({
+        tab: 'reader',
+        reason: 'Sign in to react to Freemium or Premium stories.',
+      });
+      return;
+    }
     setReactingStory(true);
     try {
       const res = await api.reactToStory(activeStory.id, reaction);
@@ -475,6 +482,13 @@ export default function App() {
 
   const handleReactToChapter = async (chapterId: string, reaction: ReactionType) => {
     if (reactingChapter) return;
+    if (activeStory?.accessTier !== 'free' && !user) {
+      setAuthModal({
+        tab: 'reader',
+        reason: 'Sign in to react to Freemium or Premium stories.',
+      });
+      return;
+    }
     setReactingChapter(true);
     try {
       const res = await api.reactToChapter(chapterId, reaction);
@@ -1759,7 +1773,7 @@ export default function App() {
 
   return (
     <div
-      className={`flex min-h-screen flex-col bg-[#F8F9FA] text-slate-900 dark:bg-[#0B0F14] dark:text-[#E5E9F0] ${
+      className={`flex min-h-screen flex-col bg-white text-[#001E2B] dark:bg-[#001E2B] dark:text-[#E8EDEB] ${
         hasWorkspace ? 'lg:h-screen lg:min-h-0 lg:overflow-hidden' : ''
       }`}
     >
@@ -1978,7 +1992,7 @@ export default function App() {
                     {brainstormPaths.map((p, idx) => (
                       <div
                         key={idx}
-                        className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-[#141A23]"
+                        className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-[#3D4F58] dark:bg-[#112733]"
                       >
                         <div>
                           <div className="text-[11px] font-medium text-teal-800 dark:text-teal-400">

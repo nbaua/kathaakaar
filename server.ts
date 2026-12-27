@@ -985,6 +985,14 @@ async function startServer(): Promise<void> {
         res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
         return;
       }
+      if (story.accessTier !== 'free' && !getAuthUserFromReq(req)) {
+        res.status(401).json({
+          error: 'Please sign in to react to Freemium or Premium stories.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
+        return;
+      }
       const parsed = reactionSchema.parse(req.body);
       const stats = toggleStoryReaction(req.params.id, getActorKey(req), parsed.reaction);
       res.json({ stats });
@@ -1011,6 +1019,15 @@ async function startServer(): Promise<void> {
       const chapter = getChapterById(req.params.id);
       if (!chapter) {
         res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const story = getStoryDetail(chapter.storyId);
+      if (story?.accessTier !== 'free' && !getAuthUserFromReq(req)) {
+        res.status(401).json({
+          error: 'Please sign in to react to Freemium or Premium stories.',
+          code: 'AUTH_REQUIRED',
+          retryable: false,
+        });
         return;
       }
       const parsed = reactionSchema.parse(req.body);

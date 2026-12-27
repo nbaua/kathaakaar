@@ -92,7 +92,7 @@ export function AuthorTooltip({
         <div
           role="tooltip"
           onClick={(e) => e.stopPropagation()}
-          className="absolute bottom-full left-0 z-40 mb-2 w-72 rounded-lg border border-slate-200 bg-white p-4 text-left shadow-xl dark:border-slate-700 dark:bg-[#141A23]"
+          className="absolute top-full left-0 z-30 mt-2 w-72 rounded-lg border border-slate-200 bg-white p-4 text-left shadow-xl dark:border-[#3D4F58] dark:bg-[#112733]"
         >
           <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-50">
             {authorName}

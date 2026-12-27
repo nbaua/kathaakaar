@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, CreditCard, Crown, Loader2, Lock, X } from 'lucide-react';
+import { Check, CreditCard, Crown, Loader2, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { formatPrice } from '../types';
 import type { AuthUser, BillingPlans, SubscriptionPayment, SubscriptionPlan } from '../types';
@@ -111,8 +111,6 @@ export function SubscriptionModal({
             <div className="flex items-center gap-2 text-xs font-medium text-teal-800 dark:text-teal-400">
               <Crown className="h-3.5 w-3.5" />
               <span>KathaaKaar Premium</span>
-              <span aria-hidden="true">·</span>
-              <span className="text-slate-500 dark:text-slate-400">Stripe Test Mode</span>
             </div>
             <h2
               id="subscription-modal-title"
@@ -213,7 +211,7 @@ export function SubscriptionModal({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
                 <CreditCard className="h-3.5 w-3.5 text-slate-400" />
-                <span>Test card details</span>
+                <span>Card details</span>
               </div>
               <div className="flex items-center gap-2 text-[11px]">
                 <button
@@ -221,7 +219,6 @@ export function SubscriptionModal({
                   onClick={() => fillTestCard('success')}
                   className="font-medium text-teal-800 hover:underline whitespace-nowrap dark:text-teal-400"
                 >
-                  Use 4242 test card
                 </button>
                 <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                 <button
@@ -316,7 +313,7 @@ export function SubscriptionModal({
             </div>
 
             <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-              No real charge is made. Card numbers and CVC codes are never stored—only the card brand and last four digits are recorded in the test payment ledger.
+              No real charge is made. Card numbers and CVC codes are never stored—only the card brand and last four digits are recorded in the payment ledger.
             </p>
           </div>
 
@@ -328,8 +325,8 @@ export function SubscriptionModal({
 
           <div className="flex items-center justify-between gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
             <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              <Lock className="h-3 w-3" />
-              Test checkout · Cancel anytime
+              <X className="h-3 w-3" />
+              Cancel Anytime
             </span>
             <div className="flex items-center gap-2">
               <button

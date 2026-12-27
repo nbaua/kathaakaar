@@ -37,8 +37,8 @@
 }
 
 .kk-driver.driver-popover .driver-popover-next-btn {
-  border: 1px solid #115e59;
-  background: #115e59;
+  border: 1px solid #00684a;
+  background: #00684a;
   color: #ffffff;
 }
 
@@ -71,8 +71,9 @@
 }
 
 .kk-driver-dark.driver-popover .driver-popover-next-btn {
-  border-color: #0d9488;
-  background: #0d9488;
+  border-color: #1db954;
+  background: #1db954;
+  color: #001e2b;
 }
 
 @theme {
@@ -80,6 +81,28 @@
   --font-prose: "Source Serif 4", Georgia, Cambria, serif;
   --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Shared energetic green for primary fills in both themes. */
+  --color-teal-50: #f9fbfa;
+  --color-teal-100: #e8edeb;
+  --color-teal-200: #c1c7c6;
+  --color-teal-300: #7f918f;
+  --color-teal-400: #62d995;
+  --color-teal-500: #1db954;
+  --color-teal-600: #1db954;
+  --color-teal-700: #169c46;
+  --color-teal-800: #1db954;
+  --color-teal-900: #169c46;
+  --color-teal-950: #117a37;
+}
+
+/* #1DB954 is not strong enough for normal text with white, while MDB Black
+   provides a readable foreground on the brand green fills. */
+.bg-teal-800,
+.bg-teal-600,
+.bg-teal-500,
+.bg-teal-400 {
+  color: #001e2b !important;
 }
 
 @keyframes outline-draft-complete {
@@ -88,12 +111,12 @@
     box-shadow: 0 0 0 0 rgba(13, 148, 136, 0);
   }
   35% {
-    border-color: #0d9488;
-    box-shadow: 0 0 0 5px rgba(13, 148, 136, 0.22);
+    border-color: #087f5b;
+    box-shadow: 0 0 0 5px rgba(8, 127, 91, 0.22);
   }
   70% {
-    border-color: #14b8a6;
-    box-shadow: 0 0 0 2px rgba(20, 184, 166, 0.12);
+    border-color: #22c55e;
+    box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.12);
   }
 }
 
@@ -105,18 +128,21 @@
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    text-rendering: optimizeLegibility;
   }
 
   body {
-    background-color: #f8f9fa;
-    color: #0f172a;
+    background-color: #ffffff;
+    color: #001e2b;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
       color 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   html.dark body {
-    background-color: #0b0f14;
-    color: #e5e9f0;
+    background-color: #001e2b;
+    color: #e8edeb;
   }
 
   button,
@@ -125,10 +151,44 @@
   input,
   textarea {
     &:focus-visible {
-      outline: 2px solid #0f766e;
+      outline: 2px solid #016bf8;
       outline-offset: 2px;
     }
   }
+
+  html.dark button,
+  html.dark a,
+  html.dark select,
+  html.dark input,
+  html.dark textarea {
+    &:focus-visible {
+      outline-color: #0498ec;
+    }
+  }
+}
+
+/* Keep dense UI copy readable without changing the application font. */
+[class~="text-[10px]"] {
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+}
+
+[class~="text-[11px]"] {
+  font-size: 12px !important;
+  line-height: 1.45 !important;
+}
+
+html:not(.dark) .text-slate-500 {
+  color: #3d4f58 !important;
+}
+
+html.dark .text-slate-400,
+html.dark .text-slate-500 {
+  color: #c1c7c6 !important;
+}
+
+html.dark .text-slate-300 {
+  color: #e8edeb !important;
 }
 
 /* Custom subtle scrollbars for reading desk & chapter list */

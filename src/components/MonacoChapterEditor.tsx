@@ -695,7 +695,7 @@ export function MonacoChapterEditor({
   }, [theme, onHelpOpenChange]);
 
   return (
-    <div className="flex h-full min-h-[620px] flex-1 flex-col bg-white dark:bg-[#0B0F14]">
+    <div className="flex h-full min-h-[620px] flex-1 flex-col bg-white dark:bg-[#001E2B]">
       {/* Chapter Header & Save Bar */}
       <div id="editor-title-save" className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-3 lg:px-6 dark:border-slate-800">
         <div className="flex min-w-0 flex-1 items-center gap-3">
@@ -964,7 +964,7 @@ export function MonacoChapterEditor({
       </div>
 
       {/* Selection Hint */}
-      <div id="editor-selection-status" className="flex items-center justify-between border-b border-slate-100 bg-white px-4 py-1.5 text-[11px] text-slate-500 lg:px-6 dark:border-slate-800/70 dark:bg-[#0B0F14] dark:text-slate-400">
+      <div id="editor-selection-status" className="flex items-center justify-between border-b border-slate-100 bg-white px-4 py-1.5 text-[11px] text-slate-500 lg:px-6 dark:border-[#3D4F58] dark:bg-[#001E2B] dark:text-[#C1C7C6]">
         <div className="min-w-0">
           <span>
             {selectionInfo

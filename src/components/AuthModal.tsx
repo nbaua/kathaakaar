@@ -200,7 +200,7 @@ export function AuthModal({
                     autoFocus
                   />
                   <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                    Sign in to unlock Freemium and Premium chapters. A 4-digit verification code will be generated for your email.
+                    Sign in to unlock Freemium and Premium content.<br/>A 4-digit verification code will be generated for your email.
                   </p>
                 </div>
 
