@@ -267,6 +267,7 @@ export function ChapterSidebar({
         {isReader && onReactToStory && (
           <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80">
             <ReactionBar
+              label="Story"
               views={story.viewCount ?? 0}
               likes={story.likeCount ?? 0}
               dislikes={story.dislikeCount ?? 0}

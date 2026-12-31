@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Check, Crown, Eye, Lock } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Crown, Lock } from 'lucide-react';
 import { formatPrice } from '../types';
 import type { AccessTier, BillingPlans, Chapter, ReactionType } from '../types';
 import type { ReaderPreferences } from '../hooks/useReadAloud';
@@ -210,27 +210,37 @@ export function ReaderView({
           className={`mx-auto ${MEASURE_CLASSES[prefs.measure]} rounded-xl border px-7 py-10 transition-colors sm:px-12 sm:py-14 ${sheetBg}`}
         >
           <header className={`mb-9 border-b pb-6 ${isInk ? 'border-[#2E2D28]' : 'border-slate-200/70 dark:border-slate-800/80'}`}>
-            <p className={`text-xs font-medium tracking-wide ${isInk ? 'text-[#A8A295]' : 'text-slate-500 dark:text-slate-400'}`}>
-              Chapter {chapter.chapterOrder}
-              {chapter.kind === 'plot_twist' ? ' · Plot twist' : ''}
-              {chapter.kind === 'character_arc' ? ' · Character arc' : ''}
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <p className={`text-xs font-medium tracking-wide ${isInk ? 'text-[#A8A295]' : 'text-slate-500 dark:text-slate-400'}`}>
+                Chapter {chapter.chapterOrder}
+                {chapter.kind === 'plot_twist' ? ' · Plot twist' : ''}
+                {chapter.kind === 'character_arc' ? ' · Character arc' : ''}
+                {!chapter.isLocked && (
+                  <>
+                    <span className="mx-2" aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {chapter.wordCount.toLocaleString()} words
+                    </span>
+                    <span className="mx-2" aria-hidden="true">·</span>
+                    <span>{readingMinutes} min read</span>
+                  </>
+                )}
+              </p>
+
               {!chapter.isLocked && (
-                <>
-                  <span className="mx-2" aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums">
-                    {chapter.wordCount.toLocaleString()} words
-                  </span>
-                  <span className="mx-2" aria-hidden="true">·</span>
-                  <span>{readingMinutes} min read</span>
-                  <span className="mx-2" aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 font-mono tabular-nums" title="Unique chapter views">
-                    <Eye className="h-3.5 w-3.5 text-slate-400" />
-                    {(chapter.viewCount ?? 0).toLocaleString()}
-                  </span>
-                </>
+                <ReactionBar
+                  label="Liked chapter?"
+                  views={chapter.viewCount ?? 0}
+                  likes={chapter.likeCount ?? 0}
+                  dislikes={chapter.dislikeCount ?? 0}
+                  userReaction={chapter.userReaction ?? null}
+                  onReact={onReactToChapter}
+                  busy={reactingChapter}
+                  compact
+                />
               )}
-            </p>
-            <h1 className={`mt-2 font-display text-3xl font-semibold leading-tight tracking-tight text-balance sm:text-4xl ${isInk ? 'text-[#F4EFE6]' : 'text-slate-900 dark:text-slate-50'}`}>
+            </div>
+            <h1 className={`mt-2.5 font-display text-3xl font-semibold leading-tight tracking-tight text-balance sm:text-4xl ${isInk ? 'text-[#F4EFE6]' : 'text-slate-900 dark:text-slate-50'}`}>
               {chapter.title}
             </h1>
           </header>
@@ -287,41 +297,26 @@ export function ReaderView({
             />
           )}
 
-          {/* Live Chapter Reaction Bar & Read Toggle */}
-          {!chapter.isLocked && (
-            <div className="mt-10 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200/70 pt-5 dark:border-slate-800/80">
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Enjoyed this chapter?
-                </span>
-                {onToggleChapterRead && (
-                  <button
-                    type="button"
-                    onClick={() => onToggleChapterRead(!isChapterRead)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
-                      isChapterRead
-                        ? 'border-amber-400/80 bg-amber-400/20 text-amber-900 hover:bg-amber-400/30 dark:border-amber-400/60 dark:bg-amber-400/15 dark:text-amber-200'
-                        : 'border-slate-300 bg-white text-slate-600 hover:border-amber-400 hover:text-amber-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-amber-400/60 dark:hover:text-amber-300'
-                    }`}
-                  >
-                    <Check className={`h-3.5 w-3.5 ${isChapterRead ? 'stroke-[3]' : ''}`} />
-                    {isChapterRead ? 'Marked read' : 'Mark as read'}
-                  </button>
-                )}
-              </div>
-              <ReactionBar
-                views={chapter.viewCount ?? 0}
-                likes={chapter.likeCount ?? 0}
-                dislikes={chapter.dislikeCount ?? 0}
-                userReaction={chapter.userReaction ?? null}
-                onReact={onReactToChapter}
-                busy={reactingChapter}
-              />
+          {/* Clean Read Toggle above navigation footer */}
+          {!chapter.isLocked && onToggleChapterRead && (
+            <div className="mt-10 flex items-center justify-end border-t border-slate-200/70 pt-5 dark:border-slate-800/80">
+              <button
+                type="button"
+                onClick={() => onToggleChapterRead(!isChapterRead)}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                  isChapterRead
+                    ? 'border-amber-400/80 bg-amber-400/20 text-amber-900 hover:bg-amber-400/30 dark:border-amber-400/60 dark:bg-amber-400/15 dark:text-amber-200'
+                    : 'border-slate-300 bg-white text-slate-600 hover:border-amber-400 hover:text-amber-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-amber-400/60 dark:hover:text-amber-300'
+                }`}
+              >
+                <Check className={`h-3.5 w-3.5 ${isChapterRead ? 'stroke-[3]' : ''}`} />
+                {isChapterRead ? 'Marked read' : 'Mark as read'}
+              </button>
             </div>
           )}
 
           {/* Sleek Chapter Navigation Footer with Title Previews */}
-          <footer className={`${chapter.isLocked ? 'mt-12 border-t border-slate-200/70 pt-6 dark:border-slate-800/80' : 'mt-6 pt-4'} flex items-center justify-between gap-3 text-xs`}>
+          <footer className={`${chapter.isLocked || !onToggleChapterRead ? 'mt-12 border-t border-slate-200/70 pt-6 dark:border-slate-800/80' : 'mt-6 pt-4'} flex items-center justify-between gap-3 text-xs`}>
             {prevChapter ? (
               <button
                 type="button"
