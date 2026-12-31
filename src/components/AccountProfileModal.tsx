@@ -435,7 +435,7 @@ export function AccountProfileModal({
                 {payments.length > 0 && (
                   <div className="mt-3 border-t border-slate-200/80 pt-3 dark:border-slate-800">
                     <p className="mb-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                      Recent test payments
+                      Recent payments
                     </p>
                     <div className="space-y-1">
                       {payments.slice(0, 4).map((p) => (

@@ -66,7 +66,7 @@ export function SubscriptionModal({
     setCardExpiry('12/29');
     setCardCvc('424');
     if (!cardholderName.trim()) {
-      setCardholderName('Test Reader');
+      setCardholderName('Reader');
     }
   };
 
@@ -219,6 +219,7 @@ export function SubscriptionModal({
                   onClick={() => fillTestCard('success')}
                   className="font-medium text-teal-800 hover:underline whitespace-nowrap dark:text-teal-400"
                 >
+                  Fill sample card
                 </button>
                 <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                 <button

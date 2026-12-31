@@ -757,7 +757,7 @@ export function AdminDashboard({
                     </div>
                     {recentPayments.length === 0 ? (
                       <p className="px-5 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-                        No test subscription payments recorded yet.
+                        No subscription payments recorded yet.
                       </p>
                     ) : (
                       <div className="overflow-x-auto">

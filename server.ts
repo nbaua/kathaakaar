@@ -1436,7 +1436,7 @@ async function startServer(): Promise<void> {
       const digits = parsed.cardNumber.replace(/\D/g, '');
       if (digits.length < 13 || digits.length > 19) {
         res.status(400).json({
-          error: 'Enter a valid card number (use test card 4242 4242 4242 4242).',
+          error: 'Enter a valid card number.',
           code: 'INVALID_CARD',
           retryable: false,
         });
@@ -1499,7 +1499,7 @@ async function startServer(): Promise<void> {
 
       if (isDeclinedTestCard) {
         res.status(402).json({
-          error: 'Your test card was declined (simulated Stripe decline). Try 4242 4242 4242 4242.',
+          error: 'Your card was declined. Please check your details or try another card.',
           code: 'CARD_DECLINED',
           retryable: false,
           payment: result.payment,
