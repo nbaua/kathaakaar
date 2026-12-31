@@ -14,7 +14,6 @@ import {
   Plus,
   RotateCcw,
   Search,
-  Shuffle,
   Star,
   ThumbsDown,
   ThumbsUp,
@@ -76,37 +75,71 @@ export function LibraryView({
   onDeleteStory,
   onSetStoryStatus,
 }: LibraryViewProps) {
-  // Featured random story chosen stably per session load (prefers published stories)
   const [featuredId, setFeaturedId] = useState<string | null>(null);
-  const featuredPool = useMemo(() => {
+  const [heroPaused, setHeroPaused] = useState(false);
+  const [featuredOrder, setFeaturedOrder] = useState<string[]>([]);
+
+  const candidatePool = useMemo(() => {
     const published = stories.filter((s) => s.status === 'published');
-    return published.length > 0 ? published : stories;
+    const source = published.length > 0 ? published : stories;
+    const withCover = source.filter((s) => Boolean(s.coverImage));
+    return withCover.length > 0 ? withCover : source;
   }, [stories]);
+
+  // Pick a random sample of up to 5 stories stably per session load
+  useEffect(() => {
+    if (candidatePool.length === 0) {
+      setFeaturedOrder([]);
+      setFeaturedId(null);
+      return;
+    }
+    setFeaturedOrder((prev) => {
+      const validExisting = prev.filter((id) => candidatePool.some((s) => s.id === id));
+      if (validExisting.length > 0 && validExisting.length === Math.min(5, candidatePool.length)) {
+        return validExisting;
+      }
+      const shuffled = [...candidatePool];
+      for (let i = shuffled.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      return shuffled.slice(0, 5).map((s) => s.id);
+    });
+  }, [candidatePool]);
+
+  const featuredPool = useMemo(() => {
+    const byId = new Map(candidatePool.map((s) => [s.id, s]));
+    const picked = featuredOrder.map((id) => byId.get(id)).filter((s): s is Story => Boolean(s));
+    return picked.length > 0 ? picked : candidatePool.slice(0, 5);
+  }, [candidatePool, featuredOrder]);
 
   useEffect(() => {
     if (featuredPool.length === 0) {
       setFeaturedId(null);
       return;
     }
-    setFeaturedId((prev) => {
-      if (prev && featuredPool.some((s) => s.id === prev)) return prev;
-      const withCover = featuredPool.filter((s) => Boolean(s.coverImage));
-      const pool = withCover.length > 0 ? withCover : featuredPool;
-      return pool[Math.floor(Math.random() * pool.length)].id;
-    });
+    setFeaturedId((prev) =>
+      prev && featuredPool.some((s) => s.id === prev) ? prev : featuredPool[0].id
+    );
   }, [featuredPool]);
+
+  // Calm automatic rotation every 12 seconds (pauses on hover/focus)
+  useEffect(() => {
+    if (featuredPool.length <= 1 || heroPaused) return;
+    const timer = window.setInterval(() => {
+      setFeaturedId((prev) => {
+        const currentIdx = featuredPool.findIndex((s) => s.id === prev);
+        const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % featuredPool.length : 0;
+        return featuredPool[nextIdx].id;
+      });
+    }, 12000);
+    return () => window.clearInterval(timer);
+  }, [featuredPool, heroPaused]);
 
   const featuredStory = useMemo(
     () => featuredPool.find((s) => s.id === featuredId) ?? featuredPool[0] ?? null,
     [featuredPool, featuredId]
   );
-
-  const shuffleFeatured = () => {
-    if (featuredPool.length <= 1) return;
-    const others = featuredPool.filter((s) => s.id !== featuredStory?.id);
-    const next = others[Math.floor(Math.random() * others.length)];
-    if (next) setFeaturedId(next.id);
-  };
 
   // Search, filters & pagination
   const [searchQuery, setSearchQuery] = useState('');
@@ -291,120 +324,137 @@ export function LibraryView({
 
   return (
     <div className="mx-auto w-full max-w-7xl px-6 py-10 lg:px-10">
-      {/* Split Editorial Hero featuring a random story */}
+      {/* Split Editorial Hero with auto-rotating featured story and integrated overlay CTA */}
       <section className="grid items-stretch gap-8 lg:grid-cols-12">
-        <div className="kk-hero-enter flex flex-col justify-between gap-8 lg:col-span-6 lg:py-4">
+        <div className="kk-hero-enter flex flex-col justify-center gap-6 lg:col-span-5 lg:py-4">
           <div className="space-y-4">
             <h1 className="font-display text-4xl font-semibold leading-[1.08] tracking-tight text-slate-900 text-balance sm:text-5xl dark:text-slate-50">
               Read full novels, with twists, and living chapters.
             </h1>
-            <p className="max-w-[54ch] font-prose text-lg leading-relaxed text-slate-600 dark:text-slate-300">
+            <p className="max-w-[46ch] font-prose text-lg leading-relaxed text-slate-600 dark:text-slate-300">
               Step into serialized worlds where quiet mysteries unfold, unexpected turns reshape every
               promise, and every chapter picks up seamlessly where your evening left off.
             </p>
           </div>
 
-          <div className="space-y-4">
-            {featuredStory && (
-              <div className="border-t border-slate-200/90 pt-4 dark:border-slate-800">
-                <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-medium text-teal-800 dark:text-teal-400">
-                    Featured today
-                    {featuredStory.genre ? ` · ${featuredStory.genre}` : ''}
-                  </span>
-                  {stories.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={shuffleFeatured}
-                      title="Show another featured story"
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                    >
-                      <Shuffle className="h-3 w-3" />
-                      Another
-                    </button>
-                  )}
-                </div>
-                <p className="mt-1 font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                  {featuredStory.title}
-                </p>
-                {featuredStory.authorName && (
-                  <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                    by{' '}
-                    <AuthorTooltip
-                      authorName={featuredStory.authorName}
-                      authorBio={featuredStory.authorBio}
-                      stories={stories}
-                      onOpenStory={onOpenStory}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-
+          {canCreateStory && (
             <div className="flex flex-wrap items-center gap-3">
-              {featuredStory && (
-                <button
-                  type="button"
-                  onClick={() => onOpenStory(featuredStory.id)}
-                  className="inline-flex items-center gap-2 rounded-md bg-teal-800 px-5 py-2.5 text-sm font-medium text-white transition-colors hover:bg-teal-900 whitespace-nowrap dark:bg-teal-600 dark:hover:bg-teal-500"
-                >
-                  Start reading
-                  <ArrowRight className="h-4 w-4" />
-                </button>
-              )}
-              {canCreateStory && (
-                <button
-                  type="button"
-                  onClick={onCreateNew}
-                  className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
-                >
-                  <Plus className="h-4 w-4" />
-                  New Story
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={onCreateNew}
+                className="inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-100 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+              >
+                <Plus className="h-4 w-4" />
+                New Story
+              </button>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* Featured Story Hero Image (compact height + continuous gentle shifting animation) */}
-        <div className="kk-hero-enter lg:col-span-6" style={{ animationDelay: '90ms' }}>
+        {/* Featured Story Hero Image with translucent overlay & Start Reading CTA */}
+        <div
+          className="kk-hero-enter lg:col-span-7"
+          style={{ animationDelay: '90ms' }}
+          onMouseEnter={() => setHeroPaused(true)}
+          onMouseLeave={() => setHeroPaused(false)}
+          onFocusCapture={() => setHeroPaused(true)}
+          onBlurCapture={() => setHeroPaused(false)}
+        >
           {featuredStory ? (
-            <button
-              type="button"
-              onClick={() => onOpenStory(featuredStory.id)}
-              className="group relative block h-56 w-full overflow-hidden rounded-xl border border-slate-200 bg-slate-200 text-left sm:h-72 lg:h-[310px] dark:border-slate-800 dark:bg-slate-900"
-            >
-              <CoverImage
-                key={featuredStory.id}
-                src={featuredStory.coverImage}
-                alt={`Cover artwork for ${featuredStory.title}`}
-                crop={featuredStory.coverCrop}
-                title={featuredStory.title}
-                imgClassName="kk-hero-drift"
-              />
-              <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/85 via-slate-950/25 to-transparent" />
-              <div className="absolute inset-x-0 bottom-0 p-5 sm:p-7">
-                <p className="text-xs font-medium tracking-wide text-teal-200/95">
-                  {[
-                    featuredStory.genre,
-                    featuredStory.language,
-                    `${featuredStory.chapterCount} chapters`,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </p>
-                <h2 className="mt-1 font-display text-2xl font-semibold leading-tight text-white text-balance sm:text-3xl">
-                  {featuredStory.title}
-                </h2>
-                {featuredStory.synopsis && (
-                  <p className="mt-1.5 line-clamp-2 max-w-[48ch] text-xs leading-relaxed text-slate-200/90 sm:text-sm">
-                    {featuredStory.synopsis}
-                  </p>
-                )}
+            <div className="group relative flex h-[340px] w-full flex-col justify-end rounded-xl border border-slate-200 bg-slate-900 sm:h-[380px] lg:h-[400px] dark:border-slate-800">
+              <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl">
+                <CoverImage
+                  key={featuredStory.id}
+                  src={featuredStory.coverImage}
+                  alt={`Cover artwork for ${featuredStory.title}`}
+                  crop={featuredStory.coverCrop}
+                  title={featuredStory.title}
+                  imgClassName="kk-hero-drift"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-slate-950/50 via-slate-950/10 to-transparent" />
               </div>
-            </button>
+
+              {/* Translucent overlay anchored at bottom directly over full-bleed cover art */}
+              <div className="relative z-10 p-3.5 sm:p-5">
+                <div
+                  key={featuredStory.id}
+                  className="kk-hero-enter flex flex-col gap-3 rounded-xl border border-white/15 bg-slate-950/32 px-5 py-4 backdrop-blur-[1.5px]"
+                >
+                  {/* Top row inside overlay: metadata label left, 5-story carousel indicators right */}
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="text-xs font-medium tracking-wide text-teal-400 [text-shadow:0_1px_6px_rgba(0,0,0,0.6)]">
+                      {[
+                        'Featured today',
+                        featuredStory.genre,
+                        featuredStory.language,
+                        `${featuredStory.chapterCount} ch`,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                    {featuredPool.length > 1 && (
+                      <div className="flex shrink-0 items-center gap-1.5" role="tablist" aria-label="Featured stories">
+                        {featuredPool.map((item) => {
+                          const isActive = item.id === featuredStory.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={isActive}
+                              aria-label={`Feature ${item.title}`}
+                              onClick={() => setFeaturedId(item.id)}
+                              className={`h-1 rounded-full transition-all duration-300 ${
+                                isActive
+                                  ? 'w-7 bg-teal-400'
+                                  : 'w-3 bg-white/50 hover:bg-white/80'
+                              }`}
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Bottom row inside overlay: title/author/synopsis left, Start Reading button right */}
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-5">
+                    <div className="min-w-0 flex-1 space-y-1 [text-shadow:0_1px_8px_rgba(0,0,0,0.65)]">
+                      <h2 className="truncate font-display text-xl font-semibold leading-tight text-white sm:text-2xl">
+                        {featuredStory.title}
+                      </h2>
+                      {featuredStory.authorName && (
+                        <div className="text-xs text-slate-100/95">
+                          by{' '}
+                          <AuthorTooltip
+                            authorName={featuredStory.authorName}
+                            authorBio={featuredStory.authorBio}
+                            stories={stories}
+                            onOpenStory={onOpenStory}
+                            tone="light"
+                          />
+                        </div>
+                      )}
+                      {featuredStory.synopsis && (
+                        <p className="line-clamp-1 max-w-[56ch] text-xs text-slate-100/90">
+                          {featuredStory.synopsis}
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenStory(featuredStory.id)}
+                      className="inline-flex shrink-0 items-center justify-center gap-2 self-start rounded-lg bg-teal-800 px-5 py-2.5 text-sm font-semibold text-[#001E2B] shadow-md transition-colors hover:bg-teal-900 whitespace-nowrap sm:self-end"
+                    >
+                      Start Reading
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           ) : (
-            <div className="flex h-56 w-full flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-100 sm:h-72 lg:h-[310px] dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex h-[340px] w-full flex-col items-center justify-center rounded-xl border border-slate-200 bg-slate-100 sm:h-[380px] lg:h-[400px] dark:border-slate-800 dark:bg-slate-900">
               <BookOpen className="h-8 w-8 text-slate-400" />
             </div>
           )}
