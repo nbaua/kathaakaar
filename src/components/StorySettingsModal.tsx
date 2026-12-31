@@ -1468,6 +1468,7 @@ export function StorySettingsModal({
 
               {step < WIZARD_STEPS.length - 1 ? (
                 <button
+                  key="wizard-next"
                   type="button"
                   onClick={() => goToStep(step + 1)}
                   className="inline-flex items-center gap-1.5 rounded-md bg-teal-800 px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
@@ -1477,6 +1478,7 @@ export function StorySettingsModal({
                 </button>
               ) : (
                 <button
+                  key="wizard-submit"
                   type="submit"
                   disabled={saving || uploadingCover}
                   className="inline-flex items-center gap-1.5 rounded-md bg-teal-800 px-5 py-2 text-xs font-medium text-white transition-colors hover:bg-teal-900 disabled:opacity-60 dark:bg-teal-600 dark:hover:bg-teal-500"

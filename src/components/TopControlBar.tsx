@@ -115,16 +115,16 @@ export function TopControlBar({
   return (
     <div className="no-print border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0F141A]">
       {/* Strict 3-Zone Top Bar */}
-      <header className="flex h-14 items-center justify-between gap-8 px-4 lg:px-6">
+      <header className="flex h-14 items-center justify-between gap-2.5 px-3 sm:gap-8 sm:px-4 lg:px-6">
         <button
           type="button"
           onClick={() => onChangeView('library')}
-          className="font-display text-xl font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 dark:text-slate-50"
+          className="font-display text-lg font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-xl dark:text-slate-50"
         >
           KathaaKaar
         </button>
 
-        <nav className="flex items-center gap-6 text-sm font-medium" aria-label="Workspace views">
+        <nav className="flex items-center gap-3 text-xs font-medium sm:gap-6 sm:text-sm" aria-label="Workspace views">
           <button
             type="button"
             onClick={() => onChangeView('library')}
@@ -177,7 +177,7 @@ export function TopControlBar({
           )}
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
           {isAdmin && view !== 'reader' && (
             <button
               type="button"
@@ -188,7 +188,7 @@ export function TopControlBar({
                   ? `AI provider settings · OpenRouter connected (${openRouterActiveCount} free models active)`
                   : 'Configure AI providers'
               }
-              className="rounded-md p-2 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-50"
+              className="rounded-md p-1.5 sm:p-2 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-50"
             >
               <KeyRound
                 className={`h-4 w-4 ${
@@ -202,7 +202,7 @@ export function TopControlBar({
             onClick={onToggleTheme}
             aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
             title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
-            className="rounded-md p-2 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-50"
+            className="rounded-md p-1.5 sm:p-2 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-50"
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
@@ -218,10 +218,10 @@ export function TopControlBar({
             <button
               type="button"
               onClick={onOpenAuth}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 whitespace-nowrap shrink-0 sm:gap-1.5 sm:px-3 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <LogIn className="h-3.5 w-3.5" />
-              Sign in
+              <span className="hidden min-[360px]:inline">Sign in</span>
             </button>
           )}
 

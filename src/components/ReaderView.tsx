@@ -73,8 +73,18 @@ export function ReaderView({
   const scrollRef = useRef<HTMLElement | null>(null);
   const [rulerY, setRulerY] = useState<number | null>(null);
   const lastRestoredNonceRef = useRef<number | null>(null);
+  const lastChapterIdRef = useRef<string | null>(null);
+  const onScrollProgressChangeRef = useRef(onScrollProgressChange);
+  const onRestoreAppliedRef = useRef(onRestoreApplied);
 
-  // Restore saved SQLite scroll position if targeted at this chapter, otherwise scroll to top on chapter switch
+  useEffect(() => {
+    onScrollProgressChangeRef.current = onScrollProgressChange;
+    onRestoreAppliedRef.current = onRestoreApplied;
+  });
+
+  // Restore saved SQLite scroll position only for a new restoreRequest nonce,
+  // and scroll to top ONLY when switching to a different chapter.id — never when
+  // parent callbacks change identity after saving reading progress or reactions.
   useEffect(() => {
     const el = scrollRef.current;
     if (
@@ -83,39 +93,56 @@ export function ReaderView({
       restoreRequest.nonce !== lastRestoredNonceRef.current
     ) {
       lastRestoredNonceRef.current = restoreRequest.nonce;
+      lastChapterIdRef.current = chapter.id;
       const pct = Math.max(0, Math.min(100, restoreRequest.scrollPct));
+      let innerRaf: number | null = null;
       const raf = window.requestAnimationFrame(() => {
         const node = scrollRef.current;
-        if (!node) return;
+        if (!node) {
+          onRestoreAppliedRef.current();
+          return;
+        }
         const maxScroll = Math.max(0, node.scrollHeight - node.clientHeight);
         if (maxScroll > 0 && pct > 0) {
           node.scrollTo({ top: (pct / 100) * maxScroll, behavior: 'auto' });
-          onScrollProgressChange(pct);
+          onScrollProgressChangeRef.current(pct);
         } else {
           node.scrollTo({ top: 0, behavior: 'auto' });
-          onScrollProgressChange(0);
+          onScrollProgressChangeRef.current(0);
         }
-        onRestoreApplied();
+        // Wait one more frame so the async scroll event queued by scrollTo runs
+        // while restore suppression is still active.
+        innerRaf = window.requestAnimationFrame(() => {
+          onRestoreAppliedRef.current();
+        });
       });
-      return () => window.cancelAnimationFrame(raf);
+      return () => {
+        window.cancelAnimationFrame(raf);
+        if (innerRaf !== null) window.cancelAnimationFrame(innerRaf);
+      };
     }
 
+    if (lastChapterIdRef.current === chapter.id) {
+      return;
+    }
+
+    lastChapterIdRef.current = chapter.id;
     if (el) {
       el.scrollTo({ top: 0, behavior: 'auto' });
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
-    onScrollProgressChange(0);
-  }, [chapter.id, restoreRequest, onRestoreApplied, onScrollProgressChange]);
+    onScrollProgressChangeRef.current(0);
+  }, [chapter.id, restoreRequest]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const maxScroll = el.scrollHeight - el.clientHeight;
     if (maxScroll <= 0) {
-      onScrollProgressChange(100);
+      onScrollProgressChangeRef.current(100);
       return;
     }
-    onScrollProgressChange((el.scrollTop / maxScroll) * 100);
+    onScrollProgressChangeRef.current((el.scrollTop / maxScroll) * 100);
   };
 
   const scrollToTop = () => {
@@ -303,14 +330,23 @@ export function ReaderView({
               <button
                 type="button"
                 onClick={() => onToggleChapterRead(!isChapterRead)}
-                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                aria-label={isChapterRead ? 'Marked read — click to mark as unread' : 'Mark chapter as read'}
+                title={isChapterRead ? 'Read — click to mark unread' : 'Mark chapter as read'}
+                className={`group inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
                   isChapterRead
-                    ? 'border-amber-400/80 bg-amber-400/20 text-amber-900 hover:bg-amber-400/30 dark:border-amber-400/60 dark:bg-amber-400/15 dark:text-amber-200'
+                    ? 'border-amber-400/80 bg-amber-400/20 text-amber-900 hover:border-amber-500 hover:bg-amber-400/35 dark:border-amber-400/60 dark:bg-amber-400/15 dark:text-amber-200 dark:hover:bg-amber-400/25'
                     : 'border-slate-300 bg-white text-slate-600 hover:border-amber-400 hover:text-amber-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-amber-400/60 dark:hover:text-amber-300'
                 }`}
               >
                 <Check className={`h-3.5 w-3.5 ${isChapterRead ? 'stroke-[3]' : ''}`} />
-                {isChapterRead ? 'Marked read' : 'Mark as read'}
+                {isChapterRead ? (
+                  <>
+                    <span className="group-hover:hidden">Marked read</span>
+                    <span className="hidden group-hover:inline">Mark as unread</span>
+                  </>
+                ) : (
+                  'Mark as read'
+                )}
               </button>
             </div>
           )}

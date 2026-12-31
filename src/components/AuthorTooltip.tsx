@@ -161,6 +161,7 @@ export function AuthorTooltip({
         <button
           ref={triggerRef}
           type="button"
+          aria-expanded={open}
           onClick={(e) => {
             e.stopPropagation();
             clearCloseTimer();

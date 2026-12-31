@@ -128,6 +128,7 @@ export default function App() {
   >(null);
   const manuallyUnreadRef = useRef<Set<string>>(new Set());
   const autoMarkingChapterRef = useRef<Set<string>>(new Set());
+  const readStateVersionRef = useRef(0);
   const [restoreRequest, setRestoreRequest] = useState<{
     chapterId: string;
     scrollPct: number;
@@ -728,9 +729,15 @@ export default function App() {
       for (const key of Array.from(manuallyUnreadRef.current)) {
         if (key.startsWith(`${storyId}:`)) manuallyUnreadRef.current.delete(key);
       }
+      if (saveProgressTimerRef.current !== null) {
+        window.clearTimeout(saveProgressTimerRef.current);
+        saveProgressTimerRef.current = null;
+      }
+      const version = ++readStateVersionRef.current;
       void api
         .setStoryRead(storyId, true)
         .then((res) => {
+          if (readStateVersionRef.current !== version) return;
           setReadState(res.readState);
           setRecentReads(res.recentReads);
         })
@@ -763,9 +770,15 @@ export default function App() {
         return;
       }
       manuallyUnreadRef.current.delete(`${activeStory.id}:${chapterId}`);
+      if (saveProgressTimerRef.current !== null) {
+        window.clearTimeout(saveProgressTimerRef.current);
+        saveProgressTimerRef.current = null;
+      }
+      const version = ++readStateVersionRef.current;
       void api
         .setChapterRead(activeStory.id, chapterId, true)
         .then((res) => {
+          if (readStateVersionRef.current !== version) return;
           setReadState(res.readState);
           setRecentReads(res.recentReads);
         })
@@ -781,6 +794,13 @@ export default function App() {
       setPendingUnread(null);
       return;
     }
+    // Cancel any queued scroll-progress write so it cannot overwrite the reset
+    // scroll position (e.g. writing 100% back right after marking unread).
+    if (saveProgressTimerRef.current !== null) {
+      window.clearTimeout(saveProgressTimerRef.current);
+      saveProgressTimerRef.current = null;
+    }
+    const version = ++readStateVersionRef.current;
     if (pendingUnread.kind === 'story') {
       const { storyId } = pendingUnread;
       for (const key of Array.from(manuallyUnreadRef.current)) {
@@ -789,6 +809,7 @@ export default function App() {
       void api
         .setStoryRead(storyId, false)
         .then((res) => {
+          if (readStateVersionRef.current !== version) return;
           setReadState(res.readState);
           setRecentReads(res.recentReads);
         })
@@ -801,10 +822,12 @@ export default function App() {
       void api
         .setChapterRead(storyId, chapterId, false)
         .then((res) => {
+          if (readStateVersionRef.current !== version) return;
           setReadState(res.readState);
           setRecentReads(res.recentReads);
         })
         .catch(() => {
+          manuallyUnreadRef.current.delete(`${storyId}:${chapterId}`);
           showToast('Could not reset chapter reading status.');
         });
     }
@@ -816,6 +839,17 @@ export default function App() {
       setReaderScrollProgress(pct);
       if (!user || suppressProgressSaveRef.current) return;
       if (view === 'reader' && activeStory && activeChapterId) {
+        const key = `${activeStory.id}:${activeChapterId}`;
+        const isManuallyUnread = manuallyUnreadRef.current.has(key);
+        // Once a reader scrolls back into the first half of a chapter they marked
+        // unread, re-arm progress saving and end-of-chapter auto-marking.
+        if (isManuallyUnread && pct < 50) {
+          manuallyUnreadRef.current.delete(key);
+        }
+        const stillManuallyUnread = manuallyUnreadRef.current.has(key);
+        if (stillManuallyUnread && pct >= 50) {
+          return;
+        }
         persistReadingProgress(activeStory.id, activeChapterId, pct, false);
         const chapter = activeStory.chapters.find((c) => c.id === activeChapterId);
         if (chapter) {
@@ -834,7 +868,6 @@ export default function App() {
               ...others,
             ];
           });
-          const key = `${activeStory.id}:${chapter.id}`;
           if (
             !chapter.isLocked &&
             pct >= 85 &&
@@ -842,10 +875,17 @@ export default function App() {
             !isChapterMarkedRead(activeStory.id, chapter.id, readState) &&
             !autoMarkingChapterRef.current.has(key)
           ) {
+            const versionAtStart = readStateVersionRef.current;
             autoMarkingChapterRef.current.add(key);
             void api
               .setChapterRead(activeStory.id, chapter.id, true)
               .then((res) => {
+                if (
+                  readStateVersionRef.current !== versionAtStart ||
+                  manuallyUnreadRef.current.has(key)
+                ) {
+                  return;
+                }
                 setReadState(res.readState);
                 setRecentReads(res.recentReads);
               })
@@ -865,6 +905,7 @@ export default function App() {
   const handleReaderSelectChapter = useCallback(
     (chapterId: string) => {
       setRestoreRequest(null);
+      suppressProgressSaveRef.current = false;
       setActiveChapterId(chapterId);
       setBrainstormPaths([]);
       if (user && activeStory) {
