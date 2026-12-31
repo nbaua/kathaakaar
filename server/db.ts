@@ -41,7 +41,13 @@ if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const DB_PATH = path.resolve(DATA_DIR, 'kathaakaar.sqlite');
+const DB_PATH = process.env.KATHAAKAAR_DB_PATH
+  ? path.resolve(process.env.KATHAAKAAR_DB_PATH)
+  : path.resolve(DATA_DIR, 'kathaakaar.sqlite');
+const dbDir = path.dirname(DB_PATH);
+if (!fs.existsSync(dbDir)) {
+  fs.mkdirSync(dbDir, { recursive: true });
+}
 const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
