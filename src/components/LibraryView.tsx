@@ -353,7 +353,7 @@ export function LibraryView({
 
         {/* Featured Story Hero Image with translucent overlay & Start Reading CTA */}
         <div
-          className="kk-hero-enter lg:col-span-7"
+          className="kk-hero-enter min-w-0 lg:col-span-7"
           style={{ animationDelay: '90ms' }}
           onMouseEnter={() => setHeroPaused(true)}
           onMouseLeave={() => setHeroPaused(false)}
@@ -361,7 +361,7 @@ export function LibraryView({
           onBlurCapture={() => setHeroPaused(false)}
         >
           {featuredStory ? (
-            <div className="group relative flex h-[340px] w-full flex-col justify-end rounded-xl border border-slate-200 bg-slate-900 sm:h-[380px] lg:h-[400px] dark:border-slate-800">
+            <div className="group relative flex h-[340px] w-full min-w-0 flex-col justify-end rounded-xl border border-slate-200 bg-slate-900 sm:h-[380px] lg:h-[400px] dark:border-slate-800">
               <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-xl">
                 <CoverImage
                   key={featuredStory.id}
@@ -375,10 +375,10 @@ export function LibraryView({
               </div>
 
               {/* Translucent overlay anchored at bottom directly over full-bleed cover art */}
-              <div className="relative z-10 p-3.5 sm:p-5">
+              <div className="relative z-10 min-w-0 p-3.5 sm:p-5">
                 <div
                   key={featuredStory.id}
-                  className="kk-hero-enter flex flex-col gap-3 rounded-xl border border-white/15 bg-slate-950/32 px-5 py-4 backdrop-blur-[1.5px]"
+                  className="kk-hero-enter min-w-0 flex flex-col gap-3 rounded-xl border border-white/15 bg-slate-950/32 px-4 py-4 sm:px-5 backdrop-blur-[1.5px]"
                 >
                   {/* Top row inside overlay: metadata label left, 5-story carousel indicators right */}
                   <div className="flex items-center justify-between gap-3">

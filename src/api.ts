@@ -4,6 +4,8 @@ import type {
   AdminOverview,
   AdminStoryRecord,
   AdminUserRecord,
+  AuditLogCategory,
+  AuditLogRecord,
   AuthUser,
   BillingPlans,
   BrainstormPath,
@@ -764,5 +766,25 @@ export const api = {
     qs.set('page', String(params.page ?? 1));
     qs.set('pageSize', String(params.pageSize ?? 10));
     return request<PaginatedResult<SubscriptionPayment>>(`/api/admin/payments?${qs.toString()}`);
+  },
+
+  getAdminLogs: (params: {
+    category?: AuditLogCategory | '';
+    search?: string;
+    actor?: string;
+    from?: string;
+    to?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.category) qs.set('category', params.category);
+    if (params.search) qs.set('search', params.search);
+    if (params.actor) qs.set('actor', params.actor);
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    qs.set('page', String(params.page ?? 1));
+    qs.set('pageSize', String(params.pageSize ?? 20));
+    return request<PaginatedResult<AuditLogRecord>>(`/api/admin/logs?${qs.toString()}`);
   },
 };

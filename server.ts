@@ -77,9 +77,11 @@ import {
   updateOutlineItem,
   updateStory,
   updateUserProfile,
+  listAuditLogs,
   upsertUserReadingPosition,
   verifyEmailLoginCode,
 } from './server/db.ts';
+import { createRequestLoggerMiddleware, recordAudit } from './server/logger.ts';
 import {
   AIError,
   brainstormNextPaths,
@@ -708,6 +710,7 @@ async function startServer(): Promise<void> {
     (req as express.Request & { user?: AuthUser | null }).user = user;
     next();
   });
+  app.use(createRequestLoggerMiddleware());
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', database: 'sqlite' });
@@ -723,6 +726,16 @@ async function startServer(): Promise<void> {
       const parsed = adminLoginSchema.parse(req.body);
       const staff = authenticateStaff(parsed.username, parsed.password);
       if (!staff) {
+        recordAudit(req, {
+          actor: null,
+          actorLabel: parsed.username,
+          actorRole: null,
+          category: 'auth',
+          action: 'auth.staff_login_failed',
+          targetType: 'user',
+          targetId: parsed.username,
+          summary: `Failed staff sign-in attempt for "${parsed.username}"`,
+        });
         res.status(401).json({
           error: 'Invalid username or password.',
           code: 'INVALID_CREDENTIALS',
@@ -731,6 +744,14 @@ async function startServer(): Promise<void> {
         return;
       }
       if (staff.isBlocked) {
+        recordAudit(req, {
+          actor: staff,
+          category: 'auth',
+          action: 'auth.staff_login_blocked',
+          targetType: 'user',
+          targetId: staff.id,
+          summary: `Blocked account "${staff.username ?? staff.id}" attempted sign-in`,
+        });
         res.status(403).json({
           error: staff.blockedReason
             ? `Your account has been blocked: ${staff.blockedReason}`
@@ -742,6 +763,14 @@ async function startServer(): Promise<void> {
       }
       const { token, expiresAt } = createSession(staff.id);
       res.cookie(SESSION_COOKIE, token, getCookieOptions(req, SESSION_COOKIE_MAX_AGE_MS));
+      recordAudit(req, {
+        actor: staff,
+        category: 'auth',
+        action: 'auth.staff_login_success',
+        targetType: 'user',
+        targetId: staff.id,
+        summary: `${staff.role === 'admin' ? 'Admin' : 'Writer'} "${staff.username ?? staff.id}" signed in`,
+      });
       res.json({ user: { ...staff, expiresAt } });
     } catch (err) {
       handleRouteError(res, err);
@@ -755,6 +784,16 @@ async function startServer(): Promise<void> {
       const parsed = requestCodeSchema.parse(req.body);
       const existing = getUserByEmail(parsed.email);
       if (existing && existing.is_blocked) {
+        recordAudit(req, {
+          actor: null,
+          actorLabel: parsed.email.toLowerCase(),
+          actorRole: 'reader',
+          category: 'auth',
+          action: 'auth.otp_request_blocked',
+          targetType: 'user',
+          targetId: existing.id,
+          summary: `Blocked reader "${parsed.email.toLowerCase()}" requested sign-in code`,
+        });
         res.status(403).json({
           error: existing.blocked_reason
             ? `Your account has been blocked: ${existing.blocked_reason}`
@@ -765,6 +804,16 @@ async function startServer(): Promise<void> {
         return;
       }
       const { expiresAt } = createEmailLoginCode(parsed.email);
+      recordAudit(req, {
+        actor: null,
+        actorLabel: parsed.email.toLowerCase(),
+        actorRole: 'reader',
+        category: 'auth',
+        action: 'auth.otp_requested',
+        targetType: 'email',
+        targetId: parsed.email.toLowerCase(),
+        summary: `Reader OTP requested for ${parsed.email.toLowerCase()}`,
+      });
       res.json({
         sent: true,
         email: parsed.email.toLowerCase(),
@@ -781,6 +830,16 @@ async function startServer(): Promise<void> {
       const parsed = verifyCodeSchema.parse(req.body);
       const user = verifyEmailLoginCode(parsed.email, parsed.code);
       if (!user) {
+        recordAudit(req, {
+          actor: null,
+          actorLabel: parsed.email.toLowerCase(),
+          actorRole: 'reader',
+          category: 'auth',
+          action: 'auth.otp_verify_failed',
+          targetType: 'email',
+          targetId: parsed.email.toLowerCase(),
+          summary: `Invalid or expired OTP code for ${parsed.email.toLowerCase()}`,
+        });
         res.status(401).json({
           error: 'Invalid or expired 4-digit code. Request a new code.',
           code: 'INVALID_CODE',
@@ -800,6 +859,14 @@ async function startServer(): Promise<void> {
       }
       const { token, expiresAt } = createSession(user.id);
       res.cookie(SESSION_COOKIE, token, getCookieOptions(req, SESSION_COOKIE_MAX_AGE_MS));
+      recordAudit(req, {
+        actor: user,
+        category: 'auth',
+        action: 'auth.otp_verify_success',
+        targetType: 'user',
+        targetId: user.id,
+        summary: `Reader "${user.email ?? user.id}" signed in via email OTP`,
+      });
       res.json({ user: { ...user, expiresAt } });
     } catch (err) {
       handleRouteError(res, err);
@@ -807,9 +874,20 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/auth/logout', (req, res) => {
+    const user = getAuthUserFromReq(req);
     const cookies = parseCookies(req.headers.cookie);
     deleteSession(cookies[SESSION_COOKIE]);
     res.clearCookie(SESSION_COOKIE, getCookieOptions(req, 0));
+    if (user) {
+      recordAudit(req, {
+        actor: user,
+        category: 'auth',
+        action: 'auth.logout',
+        targetType: 'user',
+        targetId: user.id,
+        summary: `Signed out`,
+      });
+    }
     res.json({ ok: true });
   });
 
@@ -1603,6 +1681,15 @@ async function startServer(): Promise<void> {
       }
 
       const updated = updateAdminUser(target.id, parsed);
+      recordAudit(req, {
+        actor,
+        category: 'admin',
+        action: 'admin.user_updated',
+        targetType: 'user',
+        targetId: target.id,
+        summary: `Updated user "${target.display_name || target.username || target.email || target.id}"`,
+        metadata: parsed as Record<string, unknown>,
+      });
       res.json({ user: updated });
     } catch (err) {
       handleRouteError(res, err);
@@ -1649,6 +1736,14 @@ async function startServer(): Promise<void> {
         return;
       }
       const plans = updateBillingPlans(parsed);
+      recordAudit(req, {
+        category: 'billing',
+        action: 'admin.pricing_updated',
+        targetType: 'billing_plans',
+        targetId: 'default',
+        summary: 'Updated platform subscription pricing',
+        metadata: parsed as Record<string, unknown>,
+      });
       res.json({ plans });
     } catch (err) {
       handleRouteError(res, err);
@@ -1661,6 +1756,24 @@ async function startServer(): Promise<void> {
         listAdminPayments({
           page: Number(req.query.page ?? 1),
           pageSize: Number(req.query.pageSize ?? 10),
+        })
+      );
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/admin/logs', requireAdmin, (req, res) => {
+    try {
+      res.json(
+        listAuditLogs({
+          category: typeof req.query.category === 'string' ? req.query.category : undefined,
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
+          from: typeof req.query.from === 'string' ? req.query.from : undefined,
+          to: typeof req.query.to === 'string' ? req.query.to : undefined,
+          page: Number(req.query.page ?? 1),
+          pageSize: Number(req.query.pageSize ?? 20),
         })
       );
     } catch (err) {
@@ -1711,6 +1824,15 @@ async function startServer(): Promise<void> {
         authorName: parsed.authorName?.trim() || (user.role === 'writer' ? user.displayName || user.username || '' : ''),
         status: requestedStatus,
         isPublished: false,
+      });
+      recordAudit(req, {
+        actor: user,
+        category: 'story',
+        action: 'story.created',
+        targetType: 'story',
+        targetId: story.id,
+        summary: `Created story "${story.title}"`,
+        metadata: { status: story.status, accessTier: story.accessTier, language: story.language },
       });
       res.status(201).json({ story });
     } catch (err) {
@@ -2008,6 +2130,25 @@ async function startServer(): Promise<void> {
       }
 
       const story = getStoryDetail(req.params.id, getActorKey(req));
+      if (story && (parsed.status !== undefined || parsed.accessTier !== undefined)) {
+        const changedFields: Record<string, unknown> = {};
+        if (parsed.status !== undefined && parsed.status !== existing.status) {
+          changedFields.status = { from: existing.status, to: story.status };
+        }
+        if (parsed.accessTier !== undefined && parsed.accessTier !== existing.accessTier) {
+          changedFields.accessTier = { from: existing.accessTier, to: story.accessTier };
+        }
+        if (Object.keys(changedFields).length > 0) {
+          recordAudit(req, {
+            category: user.role === 'admin' && existing.ownerId !== user.id ? 'admin' : 'story',
+            action: 'story.updated',
+            targetType: 'story',
+            targetId: story.id,
+            summary: `Updated "${story.title}" (${Object.keys(changedFields).join(', ')})`,
+            metadata: changedFields,
+          });
+        }
+      }
       res.json({ story, publishedDraftChapters, sequenceWarning });
     } catch (err) {
       handleRouteError(res, err);
@@ -2019,6 +2160,14 @@ async function startServer(): Promise<void> {
       const existing = ensureCanManageStory(req, res, req.params.id);
       if (!existing) return;
       deleteStory(req.params.id);
+      recordAudit(req, {
+        category: 'story',
+        action: 'story.deleted',
+        targetType: 'story',
+        targetId: req.params.id,
+        summary: `Deleted story "${existing.title}"`,
+        metadata: { previousStatus: existing.status, accessTier: existing.accessTier },
+      });
       res.json({ deleted: true });
     } catch (err) {
       handleRouteError(res, err);
@@ -2234,6 +2383,14 @@ async function startServer(): Promise<void> {
       }
       const freemiumAdjusted = ensureFreemiumMinimumAfterChange(existing.storyId);
       const story = getStoryDetail(existing.storyId, getActorKey(req));
+      recordAudit(req, {
+        category: 'story',
+        action: 'chapter.deleted',
+        targetType: 'chapter',
+        targetId: existing.id,
+        summary: `Deleted chapter "${existing.title}"`,
+        metadata: { storyId: existing.storyId, storyMovedToDraft },
+      });
       res.json({ deleted: true, storyMovedToDraft, freemiumAdjusted, story });
     } catch (err) {
       handleRouteError(res, err);

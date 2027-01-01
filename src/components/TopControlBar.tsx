@@ -31,7 +31,7 @@ import type {
   StoryDetail,
 } from '../types';
 
-export type WorkspaceView = 'library' | 'reader' | 'editor' | 'admin';
+export type WorkspaceView = 'library' | 'login' | 'reader' | 'editor' | 'admin' | 'author';
 
 interface TopControlBarProps {
   view: WorkspaceView;
@@ -162,11 +162,24 @@ export function TopControlBar({
               Editor
             </button>
           )}
+          {canCreateStory && (
+            <button
+              type="button"
+              onClick={() => onChangeView('author')}
+              className={`hidden sm:inline-flex whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+                view === 'author'
+                  ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
+                  : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              Author
+            </button>
+          )}
           {isAdmin && (
             <button
               type="button"
               onClick={() => onChangeView('admin')}
-              className={`whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
+              className={`hidden sm:inline-flex whitespace-nowrap shrink-0 border-b-2 py-1 transition-colors ${
                 view === 'admin'
                   ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
                   : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -211,6 +224,7 @@ export function TopControlBar({
             <AccountMenu
               user={user}
               onOpenModal={onOpenAccountModal}
+              onOpenAuthor={canCreateStory ? () => onChangeView('author') : undefined}
               onOpenAdmin={isAdmin ? () => onChangeView('admin') : undefined}
               onLogout={onLogout}
             />
@@ -229,10 +243,11 @@ export function TopControlBar({
             <button
               type="button"
               onClick={onOpenNewStory}
-              className="inline-flex items-center gap-1.5 rounded-md bg-teal-800 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-900 whitespace-nowrap shrink-0 dark:bg-teal-600 dark:hover:bg-teal-500"
+              aria-label="New Story"
+              className="inline-flex items-center gap-1.5 rounded-md bg-teal-800 px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-teal-900 whitespace-nowrap shrink-0 sm:px-3.5 dark:bg-teal-600 dark:hover:bg-teal-500"
             >
               <Plus className="h-3.5 w-3.5" />
-              New Story
+              <span className="hidden sm:inline">New Story</span>
             </button>
           )}
         </div>

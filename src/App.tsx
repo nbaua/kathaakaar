@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, CheckCircle2, Compass, GitMerge, Undo2, X } from 'lucide-react';
+import { BookOpen, CheckCircle2, Compass, GitMerge, Loader2, ShieldAlert, Undo2, X } from 'lucide-react';
 import { api, ApiError } from './api';
 import type { StoryPayload } from './api';
 import type { AccountModalTab } from './components/AccountMenu';
@@ -7,11 +7,13 @@ import { AccountProfileModal } from './components/AccountProfileModal';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AuthModal } from './components/AuthModal';
 import type { AuthTab } from './components/AuthModal';
+import { AuthorHub } from './components/AuthorHub';
 import { ChapterSidebar } from './components/ChapterSidebar';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ErrorBanner } from './components/ErrorBanner';
 import { ExportModal } from './components/ExportModal';
 import { LibraryView } from './components/LibraryView';
+import { LoginPage } from './components/LoginPage';
 import { MergeChapterModal } from './components/MergeChapterModal';
 import { MonacoChapterEditor } from './components/MonacoChapterEditor';
 import { OpenRouterModal } from './components/OpenRouterModal';
@@ -29,9 +31,18 @@ import { loadReaderPrefs, saveReaderPrefs, useReadAloud } from './hooks/useReadA
 import type { ReaderPreferences } from './hooks/useReadAloud';
 import { isChapterMarkedRead } from './utils/recentReads';
 import type { ReadStateMap, RecentReadEntry } from './utils/recentReads';
+import {
+  buildPath,
+  defaultPostLoginPath,
+  parseLocation,
+  safeInternalNextPath,
+} from './utils/router';
+import type { AppRoute } from './utils/router';
 import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, hasCustomFreemiumSelection, isOpenRouterModelId } from './types';
 import type {
   AccessTier,
+  AdminTab,
+  AuthorTab,
   AuthUser,
   BillingPlans,
   BrainstormPath,
@@ -90,12 +101,54 @@ export default function App() {
     }
   }, [theme]);
 
-  const [view, setView] = useState<WorkspaceView>('library');
+  const initialRouteRef = useRef<AppRoute>(
+    typeof window !== 'undefined'
+      ? parseLocation(window.location.pathname, window.location.search)
+      : { view: 'library' }
+  );
+  const initialRouteHandledRef = useRef(false);
+
+  const [view, setView] = useState<WorkspaceView>(() => initialRouteRef.current.view);
+  const [adminTab, setAdminTab] = useState<AdminTab>(() =>
+    initialRouteRef.current.view === 'admin' ? initialRouteRef.current.tab : 'overview'
+  );
+  const [authorTab, setAuthorTab] = useState<AuthorTab>(() =>
+    initialRouteRef.current.view === 'author' ? initialRouteRef.current.tab : 'dashboard'
+  );
+  const [loginNext, setLoginNext] = useState<string | null>(() =>
+    initialRouteRef.current.view === 'login' ? initialRouteRef.current.next : null
+  );
+  const [authChecked, setAuthChecked] = useState(false);
+
   const [editorHelpOpen, setEditorHelpOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authModal, setAuthModal] = useState<{ tab: AuthTab; reason?: string } | null>(null);
   const isAdmin = user?.role === 'admin';
   const isStaff = user?.role === 'admin' || user?.role === 'writer';
+
+  const navigate = useCallback((route: AppRoute, options?: { replace?: boolean }) => {
+    const nextPath = buildPath(route);
+    if (typeof window !== 'undefined') {
+      const current = `${window.location.pathname}${window.location.search}`;
+      if (current !== nextPath) {
+        if (options?.replace) {
+          window.history.replaceState(null, '', nextPath);
+        } else {
+          window.history.pushState(null, '', nextPath);
+        }
+      }
+    }
+    setView(route.view);
+    if (route.view === 'admin') {
+      setAdminTab(route.tab);
+    } else if (route.view === 'author') {
+      setAuthorTab(route.tab);
+    } else if (route.view === 'login') {
+      setLoginNext(route.next);
+    } else {
+      setLoginNext(null);
+    }
+  }, []);
 
   const [stories, setStories] = useState<Story[]>([]);
   const [loadingStories, setLoadingStories] = useState(true);
@@ -319,6 +372,7 @@ export default function App() {
       });
     } finally {
       setLoadingStories(false);
+      setAuthChecked(true);
     }
   }, [loadStaffResources]);
 
@@ -504,88 +558,228 @@ export default function App() {
     }
   };
 
-  const handleOpenStory = async (storyId: string, preferredChapterId?: string) => {
-    setError(null);
-    setRecentGen(null);
-    try {
-      const [{ story }, progressRes] = await Promise.all([
-        api.getStory(storyId),
-        user
-          ? api.getReadingProgress(storyId).catch(() => ({ progress: null }))
-          : Promise.resolve({ progress: null }),
-      ]);
-
-      setActiveStory(story);
-      setLanguage(story.language);
-      setAiModel(story.aiModel);
-
-      // Record a unique story view in the background (deduped by credentials+IP or IP)
-      void api
-        .recordStoryView(storyId)
-        .then((res) => applyStoryStats(storyId, res.stats))
-        .catch(() => {
-          // non-critical telemetry
-        });
-
-      const saved = progressRes?.progress ?? null;
-      const preferredExists =
-        preferredChapterId && story.chapters.some((c) => c.id === preferredChapterId);
-      const savedChapterExists =
-        saved?.chapterId && story.chapters.some((c) => c.id === saved.chapterId);
-      const targetChapterId = preferredExists
-        ? preferredChapterId!
-        : savedChapterExists
-        ? saved!.chapterId!
-        : story.chapters[0]?.id ?? null;
-
-      setActiveChapterId(targetChapterId);
-
-      const targetChapter = targetChapterId
-        ? story.chapters.find((c) => c.id === targetChapterId) ?? null
-        : null;
-      if (user && targetChapter) {
-        const initialPct =
-          savedChapterExists && targetChapterId === saved!.chapterId ? saved!.scrollPct : 0;
-        if (initialPct > 0 || targetChapter.chapterOrder > 1) {
-          setRecentReads((prev) => {
-            const others = prev.filter((item) => item.storyId !== story.id);
-            return [
-              {
-                storyId: story.id,
-                chapterId: targetChapter.id,
-                chapterOrder: targetChapter.chapterOrder,
-                chapterTitle: targetChapter.title,
-                scrollPct: Math.round(initialPct),
-                updatedAt: Date.now(),
-              },
-              ...others,
-            ];
-          });
-        }
+  const handleOpenStory = useCallback(
+    async (
+      storyId: string,
+      preferredChapterId?: string,
+      options?: {
+        targetView?: 'reader' | 'editor';
+        skipHistory?: boolean;
+        replaceUrl?: boolean;
       }
+    ) => {
+      const targetView = options?.targetView ?? 'reader';
+      setError(null);
+      setRecentGen(null);
+      try {
+        const [{ story }, progressRes] = await Promise.all([
+          api.getStory(storyId),
+          user
+            ? api.getReadingProgress(storyId).catch(() => ({ progress: null }))
+            : Promise.resolve({ progress: null }),
+        ]);
 
-      if (savedChapterExists && targetChapterId === saved!.chapterId && saved!.scrollPct > 0) {
-        suppressProgressSaveRef.current = true;
-        setRestoreRequest({
-          chapterId: targetChapterId,
-          scrollPct: saved!.scrollPct,
-          nonce: Date.now(),
+        setActiveStory(story);
+        setLanguage(story.language);
+        setAiModel(story.aiModel);
+
+        if (targetView === 'reader') {
+          // Record a unique story view in the background (deduped by credentials+IP or IP)
+          void api
+            .recordStoryView(storyId)
+            .then((res) => applyStoryStats(storyId, res.stats))
+            .catch(() => {
+              // non-critical telemetry
+            });
+        }
+
+        const saved = progressRes?.progress ?? null;
+        const preferredExists =
+          preferredChapterId && story.chapters.some((c) => c.id === preferredChapterId);
+        const savedChapterExists =
+          saved?.chapterId && story.chapters.some((c) => c.id === saved.chapterId);
+        const targetChapterId = preferredExists
+          ? preferredChapterId!
+          : savedChapterExists
+          ? saved!.chapterId!
+          : story.chapters[0]?.id ?? null;
+
+        setActiveChapterId(targetChapterId);
+
+        const targetChapter = targetChapterId
+          ? story.chapters.find((c) => c.id === targetChapterId) ?? null
+          : null;
+        if (targetView === 'reader' && user && targetChapter) {
+          const initialPct =
+            savedChapterExists && targetChapterId === saved!.chapterId ? saved!.scrollPct : 0;
+          if (initialPct > 0 || targetChapter.chapterOrder > 1) {
+            setRecentReads((prev) => {
+              const others = prev.filter((item) => item.storyId !== story.id);
+              return [
+                {
+                  storyId: story.id,
+                  chapterId: targetChapter.id,
+                  chapterOrder: targetChapter.chapterOrder,
+                  chapterTitle: targetChapter.title,
+                  scrollPct: Math.round(initialPct),
+                  updatedAt: Date.now(),
+                },
+                ...others,
+              ];
+            });
+          }
+        }
+
+        if (
+          targetView === 'reader' &&
+          savedChapterExists &&
+          targetChapterId === saved!.chapterId &&
+          saved!.scrollPct > 0
+        ) {
+          suppressProgressSaveRef.current = true;
+          setRestoreRequest({
+            chapterId: targetChapterId,
+            scrollPct: saved!.scrollPct,
+            nonce: Date.now(),
+          });
+        } else {
+          setRestoreRequest(null);
+        }
+
+        if (options?.skipHistory) {
+          setView(targetView);
+        } else {
+          navigate(
+            { view: targetView, storyId: story.id, chapterId: targetChapterId },
+            { replace: options?.replaceUrl }
+          );
+        }
+      } catch (err) {
+        setError({
+          message: err instanceof Error ? err.message : 'Failed to open story.',
+          retryable: true,
+          retryFn: () => void handleOpenStory(storyId, preferredChapterId, options),
+        });
+      }
+    },
+    [user, applyStoryStats, navigate]
+  );
+
+  // Resolve initial URL once auth state is known, including route guards & deep links
+  useEffect(() => {
+    if (!authChecked || initialRouteHandledRef.current) return;
+    initialRouteHandledRef.current = true;
+
+    const route = initialRouteRef.current;
+    if (route.view === 'admin') {
+      if (!user) {
+        navigate({ view: 'login', next: buildPath(route) }, { replace: true });
+      } else {
+        navigate(route, { replace: true });
+      }
+      return;
+    }
+
+    if (route.view === 'author') {
+      if (!user) {
+        navigate({ view: 'login', next: buildPath(route) }, { replace: true });
+      } else {
+        navigate(route, { replace: true });
+      }
+      return;
+    }
+
+    if (route.view === 'editor') {
+      if (!user) {
+        navigate({ view: 'login', next: buildPath(route) }, { replace: true });
+      } else {
+        void handleOpenStory(route.storyId, route.chapterId ?? undefined, {
+          targetView: 'editor',
+          replaceUrl: true,
+        });
+      }
+      return;
+    }
+
+    if (route.view === 'reader') {
+      void handleOpenStory(route.storyId, route.chapterId ?? undefined, {
+        targetView: 'reader',
+        replaceUrl: true,
+      });
+      return;
+    }
+
+    if (route.view === 'login' && user) {
+      const safeNext = safeInternalNextPath(route.next);
+      const allowedNext =
+        safeNext &&
+        !(safeNext.startsWith('/admin') && user.role !== 'admin') &&
+        !(safeNext.startsWith('/author') && user.role === 'reader')
+          ? safeNext
+          : defaultPostLoginPath(user.role);
+      const destRoute = parseLocation(
+        allowedNext.split('?')[0] || '/',
+        allowedNext.includes('?') ? allowedNext.slice(allowedNext.indexOf('?')) : ''
+      );
+      if (destRoute.view === 'reader') {
+        void handleOpenStory(destRoute.storyId, destRoute.chapterId ?? undefined, {
+          targetView: 'reader',
+          replaceUrl: true,
+        });
+      } else if (destRoute.view === 'editor') {
+        void handleOpenStory(destRoute.storyId, destRoute.chapterId ?? undefined, {
+          targetView: 'editor',
+          replaceUrl: true,
         });
       } else {
-        setRestoreRequest(null);
+        navigate(destRoute, { replace: true });
+      }
+    }
+  }, [authChecked, user, navigate, handleOpenStory]);
+
+  // Browser back/forward synchronization
+  const userRef = useRef<AuthUser | null>(user);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const route = parseLocation(window.location.pathname, window.location.search);
+      const currentUser = userRef.current;
+
+      if ((route.view === 'admin' || route.view === 'author' || route.view === 'editor') && !currentUser) {
+        navigate({ view: 'login', next: buildPath(route) }, { replace: true });
+        return;
       }
 
-      setView('reader');
-    } catch (err) {
-      setError({
-        message: err instanceof Error ? err.message : 'Failed to open story.',
-        retryable: true,
-        retryFn: () => void handleOpenStory(storyId, preferredChapterId),
-      });
-    }
-  };
+      if (route.view === 'reader') {
+        void handleOpenStory(route.storyId, route.chapterId ?? undefined, {
+          targetView: 'reader',
+          skipHistory: true,
+        });
+        return;
+      }
 
-  const handleAuthenticated = async (nextUser: AuthUser) => {
+      if (route.view === 'editor') {
+        void handleOpenStory(route.storyId, route.chapterId ?? undefined, {
+          targetView: 'editor',
+          skipHistory: true,
+        });
+        return;
+      }
+
+      setView(route.view);
+      if (route.view === 'admin') setAdminTab(route.tab);
+      if (route.view === 'author') setAuthorTab(route.tab);
+      if (route.view === 'login') setLoginNext(route.next);
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [navigate, handleOpenStory]);
+
+  const handleAuthenticated = async (nextUser: AuthUser, source: 'modal' | 'page' = 'modal') => {
     setUser(nextUser);
     setAuthModal(null);
     setError(null);
@@ -623,6 +817,35 @@ export default function App() {
       .catch(() => {
         // non-fatal refresh
       });
+
+    if (source === 'page') {
+      const safeNext = safeInternalNextPath(loginNext);
+      const allowedNext =
+        safeNext &&
+        !(safeNext.startsWith('/admin') && nextUser.role !== 'admin') &&
+        !(safeNext.startsWith('/author') && nextUser.role === 'reader')
+          ? safeNext
+          : defaultPostLoginPath(nextUser.role);
+      const destRoute = parseLocation(
+        allowedNext.split('?')[0] || '/',
+        allowedNext.includes('?') ? allowedNext.slice(allowedNext.indexOf('?')) : ''
+      );
+      if (destRoute.view === 'reader') {
+        void handleOpenStory(destRoute.storyId, destRoute.chapterId ?? undefined, {
+          targetView: 'reader',
+          replaceUrl: true,
+        });
+      } else if (destRoute.view === 'editor') {
+        void handleOpenStory(destRoute.storyId, destRoute.chapterId ?? undefined, {
+          targetView: 'editor',
+          replaceUrl: true,
+        });
+      } else {
+        navigate(destRoute, { replace: true });
+      }
+      return;
+    }
+
     if (activeStory) {
       const refreshed = await refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
       const canEditNext =
@@ -631,7 +854,7 @@ export default function App() {
           Boolean(refreshed?.ownerId) &&
           refreshed?.ownerId === nextUser.id);
       if (view === 'editor' && !canEditNext) {
-        setView('reader');
+        navigate({ view: 'reader', storyId: activeStory.id, chapterId: activeChapterId }, { replace: true });
       }
     }
   };
@@ -665,9 +888,13 @@ export default function App() {
     setMergeSourceChapter(null);
     setSubscriptionModal(null);
     if (view === 'editor') {
-      setView(activeStory ? 'reader' : 'library');
-    } else if (view === 'admin') {
-      setView('library');
+      if (activeStory) {
+        navigate({ view: 'reader', storyId: activeStory.id, chapterId: activeChapterId }, { replace: true });
+      } else {
+        navigate({ view: 'library' }, { replace: true });
+      }
+    } else if (view === 'admin' || view === 'author') {
+      navigate({ view: 'library' }, { replace: true });
     }
     void api
       .listStories()
@@ -908,6 +1135,9 @@ export default function App() {
       suppressProgressSaveRef.current = false;
       setActiveChapterId(chapterId);
       setBrainstormPaths([]);
+      if (activeStory) {
+        navigate({ view: 'reader', storyId: activeStory.id, chapterId }, { replace: true });
+      }
       if (user && activeStory) {
         manuallyUnreadRef.current.delete(`${activeStory.id}:${chapterId}`);
         persistReadingProgress(activeStory.id, chapterId, 0, true);
@@ -930,7 +1160,7 @@ export default function App() {
         }
       }
     },
-    [user, activeStory, persistReadingProgress]
+    [user, activeStory, persistReadingProgress, navigate]
   );
 
   const handleRestoreApplied = useCallback(() => {
@@ -947,7 +1177,11 @@ export default function App() {
         const { story } = await api.createStory(payload);
         setStoryModal(null);
         await refreshActiveStory(story.id);
-        setView(story.status === 'draft' ? 'editor' : 'reader');
+        navigate({
+          view: story.status === 'draft' ? 'editor' : 'reader',
+          storyId: story.id,
+          chapterId: null,
+        });
         showToast(
           story.status === 'draft'
             ? `Created "${story.title}" as Draft.`
@@ -1009,7 +1243,7 @@ export default function App() {
           setRecentAppend(null);
           setRecentGen(null);
           setBrainstormPaths([]);
-          setView('library');
+          navigate({ view: 'library' }, { replace: true });
         }
         showToast(`Deleted "${confirmState.title}".`);
       } else if (confirmState.kind === 'chapter' && activeStory) {
@@ -1406,7 +1640,10 @@ export default function App() {
         isPublished: false,
       });
       await refreshActiveStory(activeStory.id, chapter.id);
-      setView('editor');
+      navigate(
+        { view: 'editor', storyId: activeStory.id, chapterId: chapter.id },
+        { replace: true }
+      );
     } catch (err) {
       setError({
         message: err instanceof Error ? err.message : 'Could not create blank chapter.',
@@ -1779,7 +2016,7 @@ export default function App() {
     );
     if (navigation === 'preview') {
       setShowOutline(false);
-      setView('reader');
+      navigate({ view: 'reader', storyId: refreshedStory.id, chapterId: chapter.id });
     }
     showToast(`Drafted "${chapter.title}" from outline.`);
   };
@@ -1822,23 +2059,64 @@ export default function App() {
         <TopControlBar
           view={view}
           onChangeView={(nextView) => {
-            if (nextView === 'admin' && !isAdmin) {
-              setAuthModal({
-                tab: 'writer',
-                reason: 'Administrator access is required for the Admin Dashboard.',
-              });
+            if (nextView === 'library') {
+              navigate({ view: 'library' });
               return;
             }
-            if (nextView === 'editor' && !canEditActiveStory) {
-              setAuthModal({
-                tab: 'writer',
-                reason: user?.role === 'writer'
-                  ? 'You can only edit stories you created. Sign in as the author or admin.'
-                  : 'Sign in on the Writers tab to edit your stories.',
-              });
+            if (nextView === 'login') {
+              navigate({ view: 'login', next: null });
               return;
             }
-            setView(nextView);
+            if (nextView === 'admin') {
+              if (!user) {
+                navigate({ view: 'login', next: `/admin/${adminTab}` });
+                return;
+              }
+              if (!isAdmin) {
+                setAuthModal({
+                  tab: 'writer',
+                  reason: 'Administrator access is required for the Admin Dashboard.',
+                });
+                return;
+              }
+              navigate({ view: 'admin', tab: adminTab });
+              return;
+            }
+            if (nextView === 'author') {
+              if (!user) {
+                navigate({ view: 'login', next: `/author/${authorTab}` });
+                return;
+              }
+              if (!isStaff) {
+                setAuthModal({
+                  tab: 'writer',
+                  reason: 'Writer or admin access is required for Author Studio.',
+                });
+                return;
+              }
+              navigate({ view: 'author', tab: authorTab });
+              return;
+            }
+            if (nextView === 'reader') {
+              if (activeStory) {
+                navigate({ view: 'reader', storyId: activeStory.id, chapterId: activeChapterId });
+              }
+              return;
+            }
+            if (nextView === 'editor') {
+              if (!activeStory) return;
+              if (!canEditActiveStory) {
+                setAuthModal({
+                  tab: 'writer',
+                  reason:
+                    user?.role === 'writer'
+                      ? 'You can only edit stories you created. Sign in as the author or admin.'
+                      : 'Sign in on the Writers tab to edit your stories.',
+                });
+                return;
+              }
+              navigate({ view: 'editor', storyId: activeStory.id, chapterId: activeChapterId });
+            }
           }}
           theme={theme}
           onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
@@ -1927,25 +2205,147 @@ export default function App() {
           </div>
         )}
 
-        {view === 'admin' && isAdmin && user ? (
-          <main className="flex-1">
-            <AdminDashboard
-              currentUser={user}
-              onOpenStory={(id) => void handleOpenStory(id)}
-              onPlansUpdated={(nextPlans) => setBillingPlans(nextPlans)}
-              onStoriesChanged={() => {
-                void api
-                  .listStories()
-                  .then((res) => setStories(res.stories))
-                  .catch(() => {
-                    // non-fatal refresh
-                  });
-                if (activeStory) {
-                  void refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
-                }
-              }}
-              onToast={showToast}
+        {!authChecked && (view === 'admin' || view === 'author' || view === 'editor') ? (
+          <main className="flex flex-1 items-center justify-center px-4 py-20">
+            <div className="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Checking session…
+            </div>
+          </main>
+        ) : view === 'login' ? (
+          <main className="flex flex-1 flex-col">
+            <LoginPage
+              nextPath={loginNext}
+              onAuthenticated={(nextUser) => void handleAuthenticated(nextUser, 'page')}
+              onBackToLibrary={() => navigate({ view: 'library' })}
             />
+          </main>
+        ) : view === 'admin' ? (
+          <main className="flex-1">
+            {isAdmin && user ? (
+              <AdminDashboard
+                currentUser={user}
+                activeTab={adminTab}
+                onTabChange={(nextTab) => navigate({ view: 'admin', tab: nextTab })}
+                onOpenStory={(id) => void handleOpenStory(id)}
+                onPlansUpdated={(nextPlans) => setBillingPlans(nextPlans)}
+                onStoriesChanged={() => {
+                  void api
+                    .listStories()
+                    .then((res) => setStories(res.stories))
+                    .catch(() => {
+                      // non-fatal refresh
+                    });
+                  if (activeStory) {
+                    void refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
+                  }
+                }}
+                onToast={showToast}
+              />
+            ) : (
+              <div className="mx-auto flex max-w-md flex-col items-center px-4 py-24 text-center">
+                <ShieldAlert className="h-10 w-10 text-amber-600 dark:text-amber-400" />
+                <h1 className="mt-4 font-display text-2xl font-semibold text-slate-900 dark:text-slate-50">
+                  Access denied
+                </h1>
+                <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+                  Administrator permissions are required to view the Admin Dashboard.
+                </p>
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => navigate({ view: 'library' })}
+                    className="rounded-md bg-teal-800 px-4 py-2 text-xs font-medium text-white hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
+                  >
+                    Back to Library
+                  </button>
+                  {isStaff && (
+                    <button
+                      type="button"
+                      onClick={() => navigate({ view: 'author', tab: 'dashboard' })}
+                      className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      Author Studio
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </main>
+        ) : view === 'author' ? (
+          <main className="flex-1">
+            {isStaff && user ? (
+              <AuthorHub
+                currentUser={user}
+                activeTab={authorTab}
+                onTabChange={(nextTab) => navigate({ view: 'author', tab: nextTab })}
+                stories={stories}
+                onCreateNew={() => setStoryModal('create')}
+                onEditStory={(id) => void handleOpenStory(id, undefined, { targetView: 'editor' })}
+                onOpenStory={(id) => void handleOpenStory(id)}
+                onDeleteStory={(id, title) => void handleDeleteStory(id, title)}
+              />
+            ) : (
+              <div className="mx-auto flex max-w-md flex-col items-center px-4 py-24 text-center">
+                <ShieldAlert className="h-10 w-10 text-amber-600 dark:text-amber-400" />
+                <h1 className="mt-4 font-display text-2xl font-semibold text-slate-900 dark:text-slate-50">
+                  Writer access required
+                </h1>
+                <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+                  Sign in with a writer or administrator account to access Author Studio.
+                </p>
+                <div className="mt-6 flex items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => navigate({ view: 'library' })}
+                    className="rounded-md bg-teal-800 px-4 py-2 text-xs font-medium text-white hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
+                  >
+                    Back to Library
+                  </button>
+                </div>
+              </div>
+            )}
+          </main>
+        ) : view === 'editor' && activeStory && user && !canEditActiveStory ? (
+          <main className="flex flex-1 items-center justify-center px-4 py-20">
+            <div className="flex max-w-md flex-col items-center text-center">
+              <ShieldAlert className="h-10 w-10 text-amber-600 dark:text-amber-400" />
+              <h1 className="mt-4 font-display text-2xl font-semibold text-slate-900 dark:text-slate-50">
+                Access denied
+              </h1>
+              <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+                You can only edit stories you created.
+              </p>
+              <div className="mt-6 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    navigate({
+                      view: 'reader',
+                      storyId: activeStory.id,
+                      chapterId: activeChapterId,
+                    })
+                  }
+                  className="rounded-md bg-teal-800 px-4 py-2 text-xs font-medium text-white hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500"
+                >
+                  Open in Reader
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigate({ view: 'library' })}
+                  className="rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  Back to Library
+                </button>
+              </div>
+            </div>
+          </main>
+        ) : (view === 'reader' || view === 'editor') && !activeStory && !error ? (
+          <main className="flex flex-1 items-center justify-center px-4 py-20">
+            <div className="inline-flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading story…
+            </div>
           </main>
         ) : view === 'library' || !activeStory ? (
           <main className="flex-1">
@@ -2001,6 +2401,12 @@ export default function App() {
                 } else {
                   setActiveChapterId(id);
                   setBrainstormPaths([]);
+                  if (activeStory) {
+                    navigate(
+                      { view: 'editor', storyId: activeStory.id, chapterId: id },
+                      { replace: true }
+                    );
+                  }
                 }
               }}
               onAddBlankChapter={() => void handleAddBlankChapter()}
@@ -2334,7 +2740,13 @@ export default function App() {
         <AuthModal
           initialTab={authModal.tab}
           reasonMessage={authModal.reason}
-          onAuthenticated={(nextUser) => void handleAuthenticated(nextUser)}
+          onAuthenticated={(nextUser) => void handleAuthenticated(nextUser, 'modal')}
+          onOpenFullLogin={() => {
+            const current = `${window.location.pathname}${window.location.search}`;
+            const next = safeInternalNextPath(current);
+            setAuthModal(null);
+            navigate({ view: 'login', next });
+          }}
           onClose={() => setAuthModal(null)}
         />
       )}
@@ -2492,7 +2904,9 @@ export default function App() {
           onStorySynced={handleStorySynced}
           onJumpToChapter={(chapterId) => {
             setActiveChapterId(chapterId);
-            setView('reader');
+            if (activeStory) {
+              navigate({ view: 'reader', storyId: activeStory.id, chapterId });
+            }
           }}
           onClose={() => setShowOutline(false)}
         />

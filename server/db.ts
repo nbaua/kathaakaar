@@ -9,6 +9,8 @@ import type {
   AdminOverview,
   AdminStoryRecord,
   AdminUserRecord,
+  AuditLogCategory,
+  AuditLogRecord,
   AuthUser,
   BillingPlans,
   CancellationQuote,
@@ -264,6 +266,30 @@ db.exec(`
     FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
     FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    actor_user_id TEXT,
+    actor_label TEXT,
+    actor_role TEXT,
+    category TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    summary TEXT NOT NULL,
+    metadata_json TEXT,
+    ip_address TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
+    ON audit_logs (created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_audit_logs_category_created
+    ON audit_logs (category, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_created
+    ON audit_logs (actor_user_id, created_at DESC);
 
   CREATE INDEX IF NOT EXISTS idx_chapter_reactions_story
     ON chapter_reactions (story_id);
@@ -4146,5 +4172,182 @@ export function listAdminPayments(params: {
   };
 }
 
+// ---------- Persistent Audit Logs ----------
 
+interface AuditLogRow {
+  id: string;
+  actor_user_id: string | null;
+  actor_label: string | null;
+  actor_role: string | null;
+  category: string;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  summary: string;
+  metadata_json: string | null;
+  ip_address: string | null;
+  created_at: string;
+}
 
+const VALID_AUDIT_CATEGORIES = new Set<AuditLogCategory>([
+  'auth',
+  'admin',
+  'moderation',
+  'story',
+  'billing',
+  'settings',
+  'system',
+]);
+
+function mapAuditLog(row: AuditLogRow): AuditLogRecord {
+  let metadata: Record<string, unknown> | null = null;
+  if (row.metadata_json) {
+    try {
+      const parsed = JSON.parse(row.metadata_json);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        metadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      metadata = null;
+    }
+  }
+  const category = VALID_AUDIT_CATEGORIES.has(row.category as AuditLogCategory)
+    ? (row.category as AuditLogCategory)
+    : 'system';
+
+  return {
+    id: row.id,
+    actorUserId: row.actor_user_id,
+    actorLabel: row.actor_label,
+    actorRole: row.actor_role,
+    category,
+    action: row.action,
+    targetType: row.target_type,
+    targetId: row.target_id,
+    summary: row.summary,
+    metadata,
+    ipAddress: row.ip_address,
+    createdAt: row.created_at,
+  };
+}
+
+export function insertAuditLog(entry: {
+  actorUserId?: string | null;
+  actorLabel?: string | null;
+  actorRole?: string | null;
+  category: AuditLogCategory;
+  action: string;
+  targetType?: string | null;
+  targetId?: string | null;
+  summary: string;
+  metadataJson?: string | null;
+  ipAddress?: string | null;
+}): AuditLogRecord {
+  const id = `log_${crypto.randomUUID().slice(0, 16)}`;
+  const createdAt = nowIso();
+  db.prepare(`
+    INSERT INTO audit_logs (
+      id, actor_user_id, actor_label, actor_role, category, action,
+      target_type, target_id, summary, metadata_json, ip_address, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    entry.actorUserId ?? null,
+    entry.actorLabel ?? null,
+    entry.actorRole ?? null,
+    entry.category,
+    entry.action,
+    entry.targetType ?? null,
+    entry.targetId ?? null,
+    entry.summary,
+    entry.metadataJson ?? null,
+    entry.ipAddress ?? null,
+    createdAt
+  );
+  return {
+    id,
+    actorUserId: entry.actorUserId ?? null,
+    actorLabel: entry.actorLabel ?? null,
+    actorRole: entry.actorRole ?? null,
+    category: entry.category,
+    action: entry.action,
+    targetType: entry.targetType ?? null,
+    targetId: entry.targetId ?? null,
+    summary: entry.summary,
+    metadata: entry.metadataJson ? (JSON.parse(entry.metadataJson) as Record<string, unknown>) : null,
+    ipAddress: entry.ipAddress ?? null,
+    createdAt,
+  };
+}
+
+export function listAuditLogs(params: {
+  category?: string;
+  search?: string;
+  actor?: string;
+  from?: string;
+  to?: string;
+  page?: number;
+  pageSize?: number;
+}): PaginatedResult<AuditLogRecord> {
+  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const pageSize = Math.min(100, Math.max(5, Math.floor(params.pageSize ?? 20)));
+  const conditions: string[] = [];
+  const values: Array<string | number> = [];
+
+  if (params.category && VALID_AUDIT_CATEGORIES.has(params.category as AuditLogCategory)) {
+    conditions.push('category = ?');
+    values.push(params.category);
+  }
+  if (params.actor && params.actor.trim()) {
+    const pattern = `%${params.actor.trim()}%`;
+    conditions.push('(LOWER(COALESCE(actor_label, \'\')) LIKE LOWER(?) OR COALESCE(actor_user_id, \'\') = ?)');
+    values.push(pattern, params.actor.trim());
+  }
+  if (params.search && params.search.trim()) {
+    const pattern = `%${params.search.trim()}%`;
+    conditions.push(
+      '(LOWER(summary) LIKE LOWER(?) OR LOWER(action) LIKE LOWER(?) OR LOWER(COALESCE(actor_label, \'\')) LIKE LOWER(?) OR LOWER(COALESCE(target_id, \'\')) LIKE LOWER(?))'
+    );
+    values.push(pattern, pattern, pattern, pattern);
+  }
+  if (params.from && params.from.trim()) {
+    conditions.push('created_at >= ?');
+    values.push(params.from.trim());
+  }
+  if (params.to && params.to.trim()) {
+    const rawTo = params.to.trim();
+    const upperBound = rawTo.length === 10 ? `${rawTo}T23:59:59.999Z` : rawTo;
+    conditions.push('created_at <= ?');
+    values.push(upperBound);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const total = Number(
+    (
+      db
+        .prepare(`SELECT COUNT(*) AS cnt FROM audit_logs ${whereSql}`)
+        .get(...values) as unknown as { cnt: number }
+    ).cnt
+  );
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * pageSize;
+
+  const rows = db
+    .prepare(`
+      SELECT *
+      FROM audit_logs
+      ${whereSql}
+      ORDER BY created_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...values, pageSize, offset) as unknown as AuditLogRow[];
+
+  return {
+    items: rows.map(mapAuditLog),
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+  };
+}

@@ -35,8 +35,7 @@ test.describe('Reader experience, reactions, scroll-jump & undo read status', ()
       data: { isRead: false },
     });
     await page.reload();
-    await page.getByLabel('Search stories by title or author').fill(targetStory!.title);
-    await page.getByRole('button', { name: targetStory!.title }).first().click();
+    await expect(page).toHaveURL(new RegExp(`/story/${targetStory!.id}`));
 
     const readToggleBtn = page.locator('article button').filter({
       hasText: /Mark as read|Marked read|Mark as unread/,
@@ -93,10 +92,9 @@ test.describe('Reader experience, reactions, scroll-jump & undo read status', ()
     });
     await expect(readToggleBtn).toContainText('Mark as read');
 
-    // Reload and reopen story: must STILL be unread (proves pending 100% progress save was cancelled)
+    // Reload on story URL: must stay in Reader and STILL be unread (proves pending 100% progress save was cancelled)
     await page.reload();
-    await page.getByLabel('Search stories by title or author').fill(targetStory!.title);
-    await page.getByRole('button', { name: targetStory!.title }).first().click();
+    await expect(page).toHaveURL(new RegExp(`/story/${targetStory!.id}`));
     await expect(
       page.locator('article button').filter({ hasText: /Mark as read|Marked read/ })
     ).toContainText('Mark as read');
@@ -130,15 +128,17 @@ test.describe('Reader experience, reactions, scroll-jump & undo read status', ()
     });
 
     // Explicitly mark read if not already auto-marked by short content
+    const dialog = page.getByRole('alertdialog');
+    await expect(readToggleBtn).toBeVisible();
     const currentText = (await readToggleBtn.innerText()).trim();
     if (currentText.includes('Mark as read')) {
       await readToggleBtn.click();
     }
-    await expect(readToggleBtn).toContainText('Marked read');
-
-    // Undo read
-    await readToggleBtn.click();
-    const dialog = page.getByRole('alertdialog');
+    if (!(await dialog.isVisible())) {
+      await expect(readToggleBtn).toContainText('Marked read');
+      // Undo read
+      await readToggleBtn.click();
+    }
     await expect(dialog).toBeVisible();
     await dialog.getByRole('button', { name: 'Mark as unread' }).click();
     await expect(readToggleBtn).toContainText('Mark as read');

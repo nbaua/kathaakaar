@@ -26,6 +26,7 @@ import type {
   AccessTier,
   AdminOverview,
   AdminStoryRecord,
+  AdminTab,
   AdminUserRecord,
   AuthUser,
   BillingPlans,
@@ -35,10 +36,10 @@ import type {
   UserRole,
 } from '../types';
 
-type AdminTab = 'overview' | 'stories' | 'users' | 'pricing' | 'payments';
-
 interface AdminDashboardProps {
   currentUser: AuthUser;
+  activeTab?: AdminTab;
+  onTabChange?: (tab: AdminTab) => void;
   onOpenStory: (storyId: string) => void;
   onPlansUpdated: (plans: BillingPlans) => void;
   onStoriesChanged: () => void;
@@ -92,12 +93,19 @@ function tierTone(tier: AccessTier): string {
 
 export function AdminDashboard({
   currentUser,
+  activeTab,
+  onTabChange,
   onOpenStory,
   onPlansUpdated,
   onStoriesChanged,
   onToast,
 }: AdminDashboardProps) {
-  const [tab, setTab] = useState<AdminTab>('overview');
+  const [internalTab, setInternalTab] = useState<AdminTab>(activeTab ?? 'overview');
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: AdminTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [bannerError, setBannerError] = useState<string | null>(null);
 
   // Overview state

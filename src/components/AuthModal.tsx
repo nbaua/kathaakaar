@@ -9,6 +9,7 @@ interface AuthModalProps {
   initialTab?: AuthTab;
   reasonMessage?: string | null;
   onAuthenticated: (user: AuthUser) => void;
+  onOpenFullLogin?: () => void;
   onClose: () => void;
 }
 
@@ -16,6 +17,7 @@ export function AuthModal({
   initialTab = 'reader',
   reasonMessage,
   onAuthenticated,
+  onOpenFullLogin,
   onClose,
 }: AuthModalProps) {
   const [tab, setTab] = useState<AuthTab>(initialTab);
@@ -327,6 +329,18 @@ export function AuthModal({
                 {busy ? 'Signing in…' : 'Sign in'}
               </button>
             </form>
+          )}
+          {onOpenFullLogin && (
+            <div className="border-t border-slate-100 pt-3 text-center dark:border-slate-800">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onOpenFullLogin}
+                className="text-[11px] font-medium text-slate-500 transition-colors hover:text-teal-800 hover:underline disabled:opacity-50 dark:text-slate-400 dark:hover:text-teal-400"
+              >
+                Open full sign-in page
+              </button>
+            </div>
           )}
         </div>
       </div>

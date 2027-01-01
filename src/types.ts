@@ -549,3 +549,30 @@ export function countWords(text: string): number {
   if (!cleaned) return 0;
   return cleaned.split(/\s+/).filter(Boolean).length;
 }
+
+export type AdminTab = 'overview' | 'stories' | 'users' | 'pricing' | 'payments';
+export type AuthorTab = 'dashboard' | 'stories';
+
+export type AuditLogCategory =
+  | 'auth'
+  | 'admin'
+  | 'moderation'
+  | 'story'
+  | 'billing'
+  | 'settings'
+  | 'system';
+
+export interface AuditLogRecord {
+  id: string;
+  actorUserId: string | null;
+  actorLabel: string | null;
+  actorRole: string | null;
+  category: AuditLogCategory;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  summary: string;
+  metadata: Record<string, unknown> | null;
+  ipAddress: string | null;
+  createdAt: string;
+}
