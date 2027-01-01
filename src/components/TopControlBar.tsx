@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { AccountMenu } from './AccountMenu';
 import type { AccountModalTab } from './AccountMenu';
+import { NotificationsBell } from './NotificationsBell';
 import type {
   AuthUser,
   ContinueDestination,
@@ -55,6 +56,7 @@ interface TopControlBarProps {
   onOpenAuth: () => void;
   onOpenAccountModal: (tab: AccountModalTab) => void;
   onLogout: () => void;
+  onNavigatePath?: (path: string) => void;
   onOpenFullStorySettings: () => void;
   onOpenOutline: () => void;
   onOpenExport: () => void;
@@ -93,6 +95,7 @@ export function TopControlBar({
   onOpenAuth,
   onOpenAccountModal,
   onLogout,
+  onNavigatePath,
   onOpenFullStorySettings,
   onOpenOutline,
   onOpenExport,
@@ -115,16 +118,16 @@ export function TopControlBar({
   return (
     <div className="no-print border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0F141A]">
       {/* Strict 3-Zone Top Bar */}
-      <header className="flex h-14 items-center justify-between gap-2.5 px-3 sm:gap-8 sm:px-4 lg:px-6">
+      <header className="flex h-14 items-center justify-between gap-1.5 px-2.5 sm:gap-8 sm:px-4 lg:px-6">
         <button
           type="button"
           onClick={() => onChangeView('library')}
-          className="font-display text-lg font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-xl dark:text-slate-50"
+          className="font-display text-base font-semibold tracking-tight text-slate-900 whitespace-nowrap shrink-0 sm:text-xl dark:text-slate-50"
         >
           KathaaKaar
         </button>
 
-        <nav className="flex items-center gap-3 text-xs font-medium sm:gap-6 sm:text-sm" aria-label="Workspace views">
+        <nav className="flex items-center gap-2 text-xs font-medium sm:gap-6 sm:text-sm" aria-label="Workspace views">
           <button
             type="button"
             onClick={() => onChangeView('library')}
@@ -201,7 +204,7 @@ export function TopControlBar({
                   ? `AI provider settings · OpenRouter connected (${openRouterActiveCount} free models active)`
                   : 'Configure AI providers'
               }
-              className="rounded-md p-1.5 sm:p-2 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-50"
+              className="hidden sm:inline-flex rounded-md p-1.5 sm:p-2 text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-50"
             >
               <KeyRound
                 className={`h-4 w-4 ${
@@ -219,6 +222,8 @@ export function TopControlBar({
           >
             {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </button>
+
+          {user && <NotificationsBell userId={user.id} onNavigatePath={onNavigatePath} />}
 
           {user ? (
             <AccountMenu

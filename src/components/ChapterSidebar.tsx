@@ -44,6 +44,10 @@ interface ChapterSidebarProps {
   onDeleteChapter: (chapterId: string, title: string) => void;
   onMoveChapter: (chapterId: string, direction: 'up' | 'down') => void;
   onOpenMergeDialog: (chapter: Chapter) => void;
+  currentUserId?: string | null;
+  enableFollows?: boolean;
+  isAuthenticated?: boolean;
+  onRequireSignIn?: (reason?: string) => void;
 }
 
 function kindLabel(kind: Chapter['kind']): string {
@@ -73,6 +77,10 @@ export function ChapterSidebar({
   onDeleteChapter,
   onMoveChapter,
   onOpenMergeDialog,
+  currentUserId = null,
+  enableFollows = false,
+  isAuthenticated = false,
+  onRequireSignIn,
 }: ChapterSidebarProps) {
   const isReader = mode === 'reader';
   const estTotalMinutes = Math.max(1, Math.round(story.totalWords / 220));
@@ -140,6 +148,11 @@ export function ChapterSidebar({
             <AuthorTooltip
               authorName={story.authorName}
               authorBio={story.authorBio}
+              authorId={story.ownerId}
+              currentUserId={currentUserId}
+              enableFollows={enableFollows}
+              isAuthenticated={isAuthenticated}
+              onRequireSignIn={onRequireSignIn}
               stories={stories}
               onOpenStory={onOpenStory}
             />

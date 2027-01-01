@@ -560,7 +560,7 @@ export type AdminTab =
   | 'settings'
   | 'logs'
   | 'promos';
-export type AuthorTab = 'dashboard' | 'stories';
+export type AuthorTab = 'dashboard' | 'stories' | 'analytics' | 'schedule' | 'notifications';
 
 export type AuditLogCategory =
   | 'auth'
@@ -763,4 +763,87 @@ export interface TranslationResult {
   cached: boolean;
   provider: 'browser' | 'server_ai' | 'cache';
 }
+
+// ---------- Phase 3: Author & Creator Tools ----------
+
+export type ChapterReviewStatus = 'none' | 'in_review' | 'changes_requested' | 'approved';
+export type CollaboratorRole = 'co_author' | 'editor';
+
+export interface ChapterAnalyticsRow {
+  chapterId: string;
+  chapterOrder: number;
+  title: string;
+  isPublished: boolean;
+  views: number;
+  likes: number;
+  dislikes: number;
+  readersReached: number;
+  readersCompleted: number;
+  completionRatePct: number;
+  avgScrollPct: number;
+}
+
+export interface StoryAnalyticsSummary {
+  storyId: string;
+  title: string;
+  status: StoryStatus;
+  totalViews: number;
+  totalLikes: number;
+  totalDislikes: number;
+  followersCount: number;
+  avgCompletionRatePct: number;
+  chapters: ChapterAnalyticsRow[];
+}
+
+export interface AuthorAnalyticsOverview {
+  totalStories: number;
+  totalViews: number;
+  totalLikes: number;
+  totalDislikes: number;
+  followersCount: number;
+  overallCompletionRatePct: number;
+  stories: StoryAnalyticsSummary[];
+}
+
+export interface ScheduledChapterItem {
+  chapterId: string;
+  storyId: string;
+  storyTitle: string;
+  chapterOrder: number;
+  title: string;
+  isPublished: boolean;
+  scheduledPublishAt: string | null;
+  reviewStatus: ChapterReviewStatus;
+  reviewNotes: string;
+  updatedAt: string;
+}
+
+export interface NotificationRecord {
+  id: string;
+  userId: string;
+  type: string;
+  title: string;
+  body: string;
+  linkPath: string;
+  isRead: boolean;
+  createdAt: string;
+}
+
+export interface StoryCollaboratorRecord {
+  storyId: string;
+  userId: string;
+  role: CollaboratorRole;
+  displayName: string;
+  email: string | null;
+  username: string | null;
+  invitedBy: string | null;
+  createdAt: string;
+}
+
+export interface AuthorFollowStatus {
+  authorId: string;
+  following: boolean;
+  followerCount: number;
+}
+
 

@@ -20,7 +20,13 @@ const ADMIN_TABS = new Set<AdminTab>([
   'promos',
 ]);
 
-const AUTHOR_TABS = new Set<AuthorTab>(['dashboard', 'stories']);
+const AUTHOR_TABS = new Set<AuthorTab>([
+  'dashboard',
+  'stories',
+  'analytics',
+  'schedule',
+  'notifications',
+]);
 
 export function safeInternalNextPath(raw: string | null | undefined): string | null {
   if (!raw) return null;

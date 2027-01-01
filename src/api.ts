@@ -6,6 +6,8 @@ import type {
   AdminUserRecord,
   AuditLogCategory,
   AuditLogRecord,
+  AuthorAnalyticsOverview,
+  AuthorFollowStatus,
   AuthUser,
   BillingPlans,
   BookshelfEntry,
@@ -15,7 +17,9 @@ import type {
   Chapter,
   ChapterComment,
   ChapterKind,
+  ChapterReviewStatus,
   ChapterRevision,
+  CollaboratorRole,
   ContentReportRecord,
   ContinueDestination,
   CoverCrop,
@@ -24,6 +28,7 @@ import type {
   ExpansionDepth,
   GenerationAction,
   HighlightColor,
+  NotificationRecord,
   OpenRouterConfigState,
   OpenRouterModelOption,
   OutlineItem,
@@ -38,8 +43,10 @@ import type {
   ReportReason,
   ReportStatus,
   SavedPrompt,
+  ScheduledChapterItem,
   SiteConfig,
   Story,
+  StoryCollaboratorRecord,
   StoryDetail,
   StoryLength,
   StoryStatus,
@@ -1025,5 +1032,87 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(payload),
       }
+    ),
+
+  // ---------- Phase 3: Author & Creator Tools ----------
+
+  getAuthorAnalytics: () =>
+    request<{ analytics: AuthorAnalyticsOverview }>('/api/author/analytics'),
+
+  getAuthorSchedule: () =>
+    request<{ items: ScheduledChapterItem[] }>('/api/author/schedule'),
+
+  setChapterSchedule: (chapterId: string, scheduledPublishAt: string | null) =>
+    request<{ item: ScheduledChapterItem }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/schedule`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ scheduledPublishAt }),
+      }
+    ),
+
+  updateChapterReview: (
+    chapterId: string,
+    payload: { reviewStatus: ChapterReviewStatus; reviewNotes: string }
+  ) =>
+    request<{ item: ScheduledChapterItem }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/review`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  getAuthorFollowStatus: (authorId: string) =>
+    request<{ status: AuthorFollowStatus }>(
+      `/api/authors/${encodeURIComponent(authorId)}/follow-status`
+    ),
+
+  followAuthor: (authorId: string) =>
+    request<{ status: AuthorFollowStatus }>(
+      `/api/authors/${encodeURIComponent(authorId)}/follow`,
+      { method: 'POST' }
+    ),
+
+  unfollowAuthor: (authorId: string) =>
+    request<{ status: AuthorFollowStatus }>(
+      `/api/authors/${encodeURIComponent(authorId)}/follow`,
+      { method: 'DELETE' }
+    ),
+
+  getNotifications: () =>
+    request<{ items: NotificationRecord[]; unreadCount: number }>('/api/notifications'),
+
+  markNotificationRead: (notificationId: string) =>
+    request<{ ok: boolean }>(`/api/notifications/${encodeURIComponent(notificationId)}/read`, {
+      method: 'POST',
+    }),
+
+  markAllNotificationsRead: () =>
+    request<{ ok: boolean }>('/api/notifications/read-all', {
+      method: 'POST',
+    }),
+
+  getStoryCollaborators: (storyId: string) =>
+    request<{ collaborators: StoryCollaboratorRecord[] }>(
+      `/api/stories/${encodeURIComponent(storyId)}/collaborators`
+    ),
+
+  addStoryCollaborator: (
+    storyId: string,
+    payload: { identifier: string; role: CollaboratorRole }
+  ) =>
+    request<{ collaborator: StoryCollaboratorRecord }>(
+      `/api/stories/${encodeURIComponent(storyId)}/collaborators`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  removeStoryCollaborator: (storyId: string, userId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/stories/${encodeURIComponent(storyId)}/collaborators/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' }
     ),
 };

@@ -45,6 +45,8 @@ interface LibraryViewProps {
   onSetStoryStatus?: (storyId: string, title: string, nextStatus: StoryStatus) => void;
   featuredCount?: number;
   rotationSeconds?: number;
+  currentUserId?: string | null;
+  enableFollows?: boolean;
 }
 
 type SortOption = 'newest' | 'unread' | 'views' | 'likes' | 'longest' | 'title';
@@ -83,6 +85,8 @@ export function LibraryView({
   onSetStoryStatus,
   featuredCount = 5,
   rotationSeconds = 12,
+  currentUserId = null,
+  enableFollows = false,
 }: LibraryViewProps) {
   const safeFeaturedCount = Math.max(1, Math.min(12, Math.floor(featuredCount || 5)));
   const safeRotationMs = Math.max(3, Math.min(60, Number(rotationSeconds || 12))) * 1000;
@@ -451,6 +455,11 @@ export function LibraryView({
                           <AuthorTooltip
                             authorName={featuredStory.authorName}
                             authorBio={featuredStory.authorBio}
+                            authorId={featuredStory.ownerId}
+                            currentUserId={currentUserId}
+                            enableFollows={enableFollows}
+                            isAuthenticated={isAuthenticated}
+                            onRequireSignIn={onRequestSignIn}
                             stories={stories}
                             onOpenStory={onOpenStory}
                             tone="light"
@@ -885,6 +894,11 @@ export function LibraryView({
                         <AuthorTooltip
                           authorName={story.authorName}
                           authorBio={story.authorBio}
+                          authorId={story.ownerId}
+                          currentUserId={currentUserId}
+                          enableFollows={enableFollows}
+                          isAuthenticated={isAuthenticated}
+                          onRequireSignIn={onRequestSignIn}
                           stories={stories}
                           onOpenStory={onOpenStory}
                         />

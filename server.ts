@@ -107,7 +107,24 @@ import {
   deleteChapterComment,
   getUserReadingStats,
   setUserMonthlyGoal,
+  getAuthorAnalytics,
+  listScheduledChapters,
+  setChapterSchedule,
+  updateChapterReview,
+  getAuthorFollowStatus,
+  followAuthor,
+  unfollowAuthor,
+  notifyAuthorFollowers,
+  listUserNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+  getStoryCollaboratorRole,
+  listStoryCollaborators,
+  findUserByIdentifier,
+  addStoryCollaborator,
+  removeStoryCollaborator,
 } from './server/db.ts';
+import { startScheduledPublishLoop } from './server/scheduler.ts';
 import { createRequestLoggerMiddleware, recordAudit } from './server/logger.ts';
 import {
   AIError,
@@ -293,9 +310,11 @@ function ensureCanManageStory(
     return null;
   }
   const isOwner = user.role === 'writer' && Boolean(story.ownerId) && story.ownerId === user.id;
-  if (user.role !== 'admin' && !isOwner) {
+  const collabRole = getStoryCollaboratorRole(storyId, user.id);
+  const isCoAuthor = collabRole === 'co_author';
+  if (user.role !== 'admin' && !isOwner && !isCoAuthor) {
     res.status(403).json({
-      error: 'You can only edit or delete stories you created.',
+      error: 'You can only edit or delete stories you created or co-author.',
       code: 'NOT_OWNER',
       retryable: false,
     });
@@ -2653,6 +2672,271 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // ---------- Phase 3: Author & Creator Tools Routes ----------
+
+  const scheduleChapterSchema = z.object({
+    scheduledPublishAt: z.string().datetime({ offset: true }).or(z.string().min(10)).nullable(),
+  });
+
+  const reviewChapterSchema = z.object({
+    reviewStatus: z.enum(['none', 'in_review', 'changes_requested', 'approved']),
+    reviewNotes: z.string().max(1000).default(''),
+  });
+
+  const addCollaboratorSchema = z.object({
+    identifier: z.string().trim().min(2).max(160),
+    role: z.enum(['co_author', 'editor']).default('co_author'),
+  });
+
+  app.get('/api/author/analytics', requireWriterOrAdmin, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      res.json({ analytics: getAuthorAnalytics({ id: user.id, role: user.role }) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/author/schedule', requireWriterOrAdmin, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      res.json({ items: listScheduledChapters({ id: user.id, role: user.role }) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/chapters/:id/schedule', requireWriterOrAdmin, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      if (!ensureCanManageStory(req, res, chapter.storyId)) return;
+      const parsed = scheduleChapterSchema.parse(req.body);
+      let normalizedIso: string | null = null;
+      if (parsed.scheduledPublishAt) {
+        const dt = new Date(parsed.scheduledPublishAt);
+        if (Number.isNaN(dt.getTime())) {
+          res.status(400).json({ error: 'Invalid schedule date/time.', code: 'INVALID_DATE', retryable: false });
+          return;
+        }
+        normalizedIso = dt.toISOString();
+      }
+      const item = setChapterSchedule(chapter.id, normalizedIso);
+      recordAudit(req, {
+        actor: user,
+        category: 'story',
+        action: normalizedIso ? 'chapter.scheduled' : 'chapter.schedule_cleared',
+        targetType: 'chapter',
+        targetId: chapter.id,
+        summary: normalizedIso
+          ? `Scheduled "${chapter.title}" for ${normalizedIso}`
+          : `Cleared schedule for "${chapter.title}"`,
+        metadata: { storyId: chapter.storyId, scheduledPublishAt: normalizedIso },
+      });
+      res.json({ item });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/chapters/:id/review', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const story = getStoryDetail(chapter.storyId);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const isOwner = Boolean(story.ownerId) && story.ownerId === user.id;
+      const collabRole = getStoryCollaboratorRole(story.id, user.id);
+      const canReview = user.role === 'admin' || isOwner || collabRole === 'co_author' || collabRole === 'editor';
+      if (!canReview) {
+        res.status(403).json({ error: 'Not authorized to review this chapter.', code: 'FORBIDDEN', retryable: false });
+        return;
+      }
+      const parsed = reviewChapterSchema.parse(req.body);
+      const item = updateChapterReview(chapter.id, parsed.reviewStatus, parsed.reviewNotes);
+      recordAudit(req, {
+        actor: user,
+        category: 'story',
+        action: 'chapter.review_updated',
+        targetType: 'chapter',
+        targetId: chapter.id,
+        summary: `Set review status of "${chapter.title}" to ${parsed.reviewStatus}`,
+        metadata: { storyId: story.id, reviewStatus: parsed.reviewStatus },
+      });
+      res.json({ item });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Author follows
+  app.get('/api/authors/:authorId/follow-status', (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req);
+      res.json({ status: getAuthorFollowStatus(req.params.authorId, user?.id ?? null) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/authors/:authorId/follow', requireAuth, (req, res) => {
+    try {
+      if (!getSiteConfig().enableFollows) {
+        res.status(403).json({ error: 'Author follows are currently disabled.', code: 'FOLLOWS_DISABLED', retryable: false });
+        return;
+      }
+      const user = getAuthUserFromReq(req)!;
+      const status = followAuthor(user.id, req.params.authorId);
+      res.json({ status });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/authors/:authorId/follow', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const status = unfollowAuthor(user.id, req.params.authorId);
+      res.json({ status });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Notifications
+  app.get('/api/notifications', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      res.json(listUserNotifications(user.id, 30));
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/notifications/:id/read', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      markNotificationRead(user.id, req.params.id);
+      res.json({ ok: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      markAllNotificationsRead(user.id);
+      res.json({ ok: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Story Collaborators
+  app.get('/api/stories/:id/collaborators', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const story = getStoryDetail(req.params.id);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const isOwner = Boolean(story.ownerId) && story.ownerId === user.id;
+      const collabRole = getStoryCollaboratorRole(story.id, user.id);
+      if (user.role !== 'admin' && !isOwner && !collabRole) {
+        res.status(403).json({ error: 'Forbidden.', code: 'FORBIDDEN', retryable: false });
+        return;
+      }
+      res.json({ collaborators: listStoryCollaborators(story.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/stories/:id/collaborators', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const story = getStoryDetail(req.params.id);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const isOwner = Boolean(story.ownerId) && story.ownerId === user.id;
+      if (user.role !== 'admin' && !isOwner) {
+        res.status(403).json({ error: 'Only the story owner or admin can invite collaborators.', code: 'FORBIDDEN', retryable: false });
+        return;
+      }
+      const parsed = addCollaboratorSchema.parse(req.body);
+      const targetUser = findUserByIdentifier(parsed.identifier);
+      if (!targetUser) {
+        res.status(404).json({ error: 'No user found with that username or email.', code: 'USER_NOT_FOUND', retryable: false });
+        return;
+      }
+      if (story.ownerId && targetUser.id === story.ownerId) {
+        res.status(400).json({ error: 'The story owner already has full access.', code: 'IS_OWNER', retryable: false });
+        return;
+      }
+      const collaborator = addStoryCollaborator({
+        storyId: story.id,
+        userId: targetUser.id,
+        role: parsed.role,
+        invitedBy: user.id,
+      });
+      recordAudit(req, {
+        actor: user,
+        category: 'story',
+        action: 'story.collaborator_added',
+        targetType: 'story',
+        targetId: story.id,
+        summary: `Added ${targetUser.displayName || targetUser.email || targetUser.username} as ${parsed.role} on "${story.title}"`,
+        metadata: { collaboratorUserId: targetUser.id, role: parsed.role },
+      });
+      res.status(201).json({ collaborator });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/stories/:id/collaborators/:userId', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const story = getStoryDetail(req.params.id);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const isOwner = Boolean(story.ownerId) && story.ownerId === user.id;
+      if (user.role !== 'admin' && !isOwner) {
+        res.status(403).json({ error: 'Only the story owner or admin can remove collaborators.', code: 'FORBIDDEN', retryable: false });
+        return;
+      }
+      removeStoryCollaborator(story.id, req.params.userId);
+      recordAudit(req, {
+        actor: user,
+        category: 'story',
+        action: 'story.collaborator_removed',
+        targetType: 'story',
+        targetId: story.id,
+        summary: `Removed collaborator "${req.params.userId}" from "${story.title}"`,
+      });
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   // Stories
   app.get('/api/stories', (req, res) => {
     try {
@@ -3114,6 +3398,18 @@ async function startServer(): Promise<void> {
 
       const { unpublishStory: _ignoreUnpublishStory, ...chapterPatch } = parsed;
       const chapter = updateChapter(req.params.id, chapterPatch);
+      if (chapter && parsed.isPublished === true && existing.isPublished === false) {
+        const storyForNotify = getStoryDetail(existing.storyId);
+        if (storyForNotify?.ownerId) {
+          notifyAuthorFollowers({
+            authorUserId: storyForNotify.ownerId,
+            title: `New chapter in ${storyForNotify.title}`,
+            body: `“${chapter.title}” is now live to read.`,
+            linkPath: `/story/${storyForNotify.id}/chapter/${chapter.id}`,
+            type: 'new_chapter',
+          });
+        }
+      }
       if (storyMovedToDraft) {
         updateStory(existing.storyId, { status: 'draft', isPublished: false });
       }
@@ -3901,6 +4197,7 @@ async function startServer(): Promise<void> {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`KathaaKaar server running on http://localhost:${PORT}`);
+    startScheduledPublishLoop(60_000);
   });
 }
 

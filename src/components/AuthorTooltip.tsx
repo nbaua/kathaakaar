@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, Heart } from 'lucide-react';
+import { Eye, Heart, UserCheck, UserPlus } from 'lucide-react';
+import { api } from '../api';
 import type { Story } from '../types';
 
 interface AuthorTooltipProps {
   authorName: string;
   authorBio?: string;
+  authorId?: string | null;
+  currentUserId?: string | null;
+  enableFollows?: boolean;
+  isAuthenticated?: boolean;
+  onRequireSignIn?: (reason?: string) => void;
   stories: Story[];
   onOpenStory: (storyId: string) => void;
   className?: string;
@@ -25,6 +31,11 @@ const TRIGGER_GAP = 8;
 export function AuthorTooltip({
   authorName,
   authorBio,
+  authorId = null,
+  currentUserId = null,
+  enableFollows = false,
+  isAuthenticated = false,
+  onRequireSignIn,
   stories,
   onOpenStory,
   className = '',
@@ -32,9 +43,15 @@ export function AuthorTooltip({
 }: AuthorTooltipProps) {
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<TooltipCoords>({ top: 0, left: 0, maxWidth: TOOLTIP_WIDTH });
+  const [following, setFollowing] = useState(false);
+  const [followerCount, setFollowerCount] = useState<number | null>(null);
+  const [followBusy, setFollowBusy] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const openedAtRef = useRef<number>(0);
+
+  const canShowFollow = Boolean(enableFollows && authorId && authorId !== currentUserId);
 
   const normalized = authorName.trim().toLowerCase();
 
@@ -67,7 +84,10 @@ export function AuthorTooltip({
 
   const show = () => {
     clearCloseTimer();
-    setOpen(true);
+    setOpen((prev) => {
+      if (!prev) openedAtRef.current = Date.now();
+      return true;
+    });
   };
 
   const scheduleHide = () => {
@@ -142,6 +162,46 @@ export function AuthorTooltip({
 
   useEffect(() => () => clearCloseTimer(), []);
 
+  useEffect(() => {
+    if (!open || !canShowFollow || !authorId) return;
+    let cancelled = false;
+    api
+      .getAuthorFollowStatus(authorId)
+      .then((res) => {
+        if (cancelled) return;
+        setFollowing(res.status.following);
+        setFollowerCount(res.status.followerCount);
+      })
+      .catch(() => {
+        // non-fatal follow status lookup
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, canShowFollow, authorId, currentUserId]);
+
+  const handleToggleFollow = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!authorId || followBusy) return;
+    if (!isAuthenticated) {
+      setOpen(false);
+      onRequireSignIn?.(`Sign in to follow ${authorName} and get new-chapter alerts.`);
+      return;
+    }
+    setFollowBusy(true);
+    try {
+      const res = following
+        ? await api.unfollowAuthor(authorId)
+        : await api.followAuthor(authorId);
+      setFollowing(res.status.following);
+      setFollowerCount(res.status.followerCount);
+    } catch {
+      // ignore transient toggle error
+    } finally {
+      setFollowBusy(false);
+    }
+  };
+
   if (!authorName.trim()) return null;
 
   return (
@@ -165,7 +225,13 @@ export function AuthorTooltip({
           onClick={(e) => {
             e.stopPropagation();
             clearCloseTimer();
-            setOpen((prev) => !prev);
+            if (open && Date.now() - openedAtRef.current < 300) {
+              return;
+            }
+            setOpen((prev) => {
+              if (!prev) openedAtRef.current = Date.now();
+              return !prev;
+            });
           }}
           className={`underline decoration-dotted underline-offset-4 transition-colors focus-visible:rounded-xs ${
             tone === 'light'
@@ -194,10 +260,44 @@ export function AuthorTooltip({
             onClick={(e) => e.stopPropagation()}
             className="z-[9999] max-h-[calc(100vh-24px)] overflow-y-auto rounded-lg border border-slate-200 bg-white p-4 text-left shadow-2xl dark:border-[#3D4F58] dark:bg-[#112733]"
           >
-            <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-50">
-              {authorName}
-            </p>
-            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="font-display text-sm font-semibold text-slate-900 dark:text-slate-50">
+                  {authorName}
+                </p>
+                {followerCount !== null && enableFollows && (
+                  <p className="text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                    {followerCount} {followerCount === 1 ? 'follower' : 'followers'}
+                  </p>
+                )}
+              </div>
+              {canShowFollow && (
+                <button
+                  type="button"
+                  disabled={followBusy}
+                  onClick={(e) => void handleToggleFollow(e)}
+                  data-testid="author-follow-button"
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                    following
+                      ? 'border border-slate-300 bg-slate-100 text-slate-700 hover:bg-slate-200 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+                      : 'bg-teal-800 text-white hover:bg-teal-900 dark:bg-teal-600 dark:hover:bg-teal-500'
+                  }`}
+                >
+                  {following ? (
+                    <>
+                      <UserCheck className="h-3 w-3" />
+                      Following
+                    </>
+                  ) : (
+                    <>
+                      <UserPlus className="h-3 w-3" />
+                      Follow
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
               {resolvedBio || 'KathaaKaar storyteller.'}
             </p>
 

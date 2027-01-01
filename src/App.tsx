@@ -2195,6 +2195,19 @@ export default function App() {
           onOpenAuth={() => setAuthModal({ tab: 'reader' })}
           onOpenAccountModal={(tab) => setAccountModalTab(tab)}
           onLogout={() => void handleLogout()}
+          onNavigatePath={(path) => {
+            const dest = parseLocation(
+              path.split('?')[0] || '/',
+              path.includes('?') ? path.slice(path.indexOf('?')) : ''
+            );
+            if (dest.view === 'reader' || dest.view === 'editor') {
+              void handleOpenStory(dest.storyId, dest.chapterId ?? undefined, {
+                targetView: dest.view,
+              });
+            } else {
+              navigate(dest);
+            }
+          }}
           onOpenFullStorySettings={() => setStoryModal('edit')}
           onOpenOutline={() => setShowOutline(true)}
           onOpenExport={() => setShowExport(true)}
@@ -2393,6 +2406,19 @@ export default function App() {
                 onCreateNew={() => setStoryModal('create')}
                 onEditStory={(id) => void handleOpenStory(id, undefined, { targetView: 'editor' })}
                 onOpenStory={(id) => void handleOpenStory(id)}
+                onNavigatePath={(path) => {
+                  const dest = parseLocation(
+                    path.split('?')[0] || '/',
+                    path.includes('?') ? path.slice(path.indexOf('?')) : ''
+                  );
+                  if (dest.view === 'reader' || dest.view === 'editor') {
+                    void handleOpenStory(dest.storyId, dest.chapterId ?? undefined, {
+                      targetView: dest.view,
+                    });
+                  } else {
+                    navigate(dest);
+                  }
+                }}
                 onDeleteStory={(id, title) => void handleDeleteStory(id, title)}
               />
             ) : (
@@ -2480,6 +2506,8 @@ export default function App() {
               }
               featuredCount={siteConfig.featuredCount}
               rotationSeconds={siteConfig.rotationSeconds}
+              currentUserId={user?.id ?? null}
+              enableFollows={siteConfig.enableFollows}
             />
           </main>
         ) : (
@@ -2527,6 +2555,10 @@ export default function App() {
               onDeleteChapter={(id, title) => void handleDeleteChapter(id, title)}
               onMoveChapter={(id, dir) => void handleMoveChapter(id, dir)}
               onOpenMergeDialog={(ch) => setMergeSourceChapter(ch)}
+              currentUserId={user?.id ?? null}
+              enableFollows={siteConfig.enableFollows}
+              isAuthenticated={Boolean(user)}
+              onRequireSignIn={(reason) => setAuthModal({ tab: 'reader', reason })}
             />
             )}
 

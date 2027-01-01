@@ -100,6 +100,9 @@ export const chapters = sqliteTable(
     draftContent: text('draft_content'),
     draftUpdatedAt: text('draft_updated_at'),
     isFree: integer('is_free'),
+    scheduledPublishAt: text('scheduled_publish_at'),
+    reviewStatus: text('review_status').notNull().default('none'),
+    reviewNotes: text('review_notes').notNull().default(''),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
@@ -527,6 +530,87 @@ export const readingActivityDays = sqliteTable(
   (table) => [primaryKey({ columns: [table.userId, table.activityDate] })]
 );
 
+// ---------- Phase 3: Author & Creator Tools ----------
+
+export const chapterReadEvents = sqliteTable(
+  'chapter_read_events',
+  {
+    storyId: text('story_id')
+      .notNull()
+      .references(() => stories.id, { onDelete: 'cascade' }),
+    chapterId: text('chapter_id')
+      .notNull()
+      .references(() => chapters.id, { onDelete: 'cascade' }),
+    userKey: text('user_key').notNull(),
+    maxScrollPct: integer('max_scroll_pct').notNull().default(0),
+    completed: integer('completed').notNull().default(0),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.chapterId, table.userKey] }),
+    index('idx_chapter_read_events_story').on(table.storyId),
+  ]
+);
+
+export const authorFollows = sqliteTable(
+  'author_follows',
+  {
+    followerUserId: text('follower_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    authorUserId: text('author_user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.followerUserId, table.authorUserId] }),
+    index('idx_author_follows_author').on(table.authorUserId),
+  ]
+);
+
+export const notifications = sqliteTable(
+  'notifications',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    type: text('type').notNull(),
+    title: text('title').notNull(),
+    body: text('body').notNull().default(''),
+    linkPath: text('link_path').notNull().default('/'),
+    isRead: integer('is_read').notNull().default(0),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_notifications_user_read_created').on(
+      table.userId,
+      table.isRead,
+      table.createdAt
+    ),
+  ]
+);
+
+export const storyCollaborators = sqliteTable(
+  'story_collaborators',
+  {
+    storyId: text('story_id')
+      .notNull()
+      .references(() => stories.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    role: text('role').notNull().default('co_author'),
+    invitedBy: text('invited_by'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.storyId, table.userId] }),
+    index('idx_story_collaborators_user').on(table.userId),
+  ]
+);
+
 export const schema = {
   users,
   sessions,
@@ -557,4 +641,9 @@ export const schema = {
   userHighlights,
   chapterComments,
   readingActivityDays,
+  chapterReadEvents,
+  authorFollows,
+  notifications,
+  storyCollaborators,
 };
+

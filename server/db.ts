@@ -14,21 +14,27 @@ import type {
   AdminUserRecord,
   AuditLogCategory,
   AuditLogRecord,
+  AuthorAnalyticsOverview,
+  AuthorFollowStatus,
   AuthUser,
   BillingPlans,
   BookshelfEntry,
   BookshelfType,
   CancellationQuote,
   Chapter,
+  ChapterAnalyticsRow,
   ChapterComment,
   ChapterKind,
+  ChapterReviewStatus,
   ChapterRevision,
+  CollaboratorRole,
   CommentStatus,
   ContentReportRecord,
   CoverCrop,
   EngagementStats,
   GenerationAction,
   HighlightColor,
+  NotificationRecord,
   OpenRouterModelOption,
   OutlineItem,
   PaginatedResult,
@@ -41,8 +47,11 @@ import type {
   ReportReason,
   ReportStatus,
   SavedPrompt,
+  ScheduledChapterItem,
   SiteConfig,
   Story,
+  StoryAnalyticsSummary,
+  StoryCollaboratorRecord,
   StoryDetail,
   StoryLength,
   StoryStatus,
@@ -518,6 +527,62 @@ db.exec(`
     PRIMARY KEY (user_id, activity_date),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS chapter_read_events (
+    story_id TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    user_key TEXT NOT NULL,
+    max_scroll_pct INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (chapter_id, user_key),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chapter_read_events_story
+    ON chapter_read_events(story_id);
+
+  CREATE TABLE IF NOT EXISTS author_follows (
+    follower_user_id TEXT NOT NULL,
+    author_user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (follower_user_id, author_user_id),
+    FOREIGN KEY (follower_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_author_follows_author
+    ON author_follows(author_user_id);
+
+  CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    link_path TEXT NOT NULL DEFAULT '/',
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created
+    ON notifications(user_id, is_read, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS story_collaborators (
+    story_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'co_author',
+    invited_by TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (story_id, user_id),
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_story_collaborators_user
+    ON story_collaborators(user_id);
 `);
 
 // Safe migrations: add newer story metadata columns if absent
@@ -583,6 +648,15 @@ if (!chapterColumns.some((c) => c.name === 'draft_updated_at')) {
 }
 if (!chapterColumns.some((c) => c.name === 'is_free')) {
   db.exec('ALTER TABLE chapters ADD COLUMN is_free INTEGER;');
+}
+if (!chapterColumns.some((c) => c.name === 'scheduled_publish_at')) {
+  db.exec('ALTER TABLE chapters ADD COLUMN scheduled_publish_at TEXT;');
+}
+if (!chapterColumns.some((c) => c.name === 'review_status')) {
+  db.exec("ALTER TABLE chapters ADD COLUMN review_status TEXT NOT NULL DEFAULT 'none';");
+}
+if (!chapterColumns.some((c) => c.name === 'review_notes')) {
+  db.exec("ALTER TABLE chapters ADD COLUMN review_notes TEXT NOT NULL DEFAULT '';");
 }
 
 // Populate starter stories with genre/author metadata if still blank
@@ -3191,6 +3265,10 @@ export function upsertUserReadingPosition(
       updated_at = excluded.updated_at
   `).run(userId, storyId, chapterId, clamped, ts);
 
+  if (chapterId) {
+    recordChapterReadEvent(storyId, chapterId, `user:${userId}`, clamped, clamped >= 95);
+  }
+
   return {
     storyId,
     chapterId,
@@ -3263,6 +3341,7 @@ export function setUserChapterRead(
         const words = chapterRow ? countWords(chapterRow.content) : 0;
         recordReadingActivity(userId, words, 1);
       }
+      recordChapterReadEvent(storyId, chapterId, `user:${userId}`, 100, true);
 
       const totals = db
         .prepare(`
@@ -6006,4 +6085,784 @@ export function getUserReadingStats(userId: string): ReadingStats {
     recentDays,
   };
 }
+
+// ---------- Phase 3: Author & Creator Tools (Drizzle ORM) ----------
+
+export function recordChapterReadEvent(
+  storyId: string,
+  chapterId: string,
+  userKey: string,
+  scrollPct: number,
+  completed = false
+): void {
+  const safePct = Math.max(0, Math.min(100, Math.round(scrollPct)));
+  const safeCompleted = completed || safePct >= 95 ? 1 : 0;
+  const ts = nowIso();
+  orm
+    .insert(schema.chapterReadEvents)
+    .values({
+      storyId,
+      chapterId,
+      userKey,
+      maxScrollPct: safePct,
+      completed: safeCompleted,
+      updatedAt: ts,
+    })
+    .onConflictDoUpdate({
+      target: [schema.chapterReadEvents.chapterId, schema.chapterReadEvents.userKey],
+      set: {
+        maxScrollPct: sql`MAX(${schema.chapterReadEvents.maxScrollPct}, ${safePct})`,
+        completed: sql`MAX(${schema.chapterReadEvents.completed}, ${safeCompleted})`,
+        updatedAt: ts,
+      },
+    })
+    .run();
+}
+
+export function getStoryCollaboratorRole(
+  storyId: string,
+  userId: string
+): CollaboratorRole | null {
+  const row = orm
+    .select({ role: schema.storyCollaborators.role })
+    .from(schema.storyCollaborators)
+    .where(
+      and(
+        eq(schema.storyCollaborators.storyId, storyId),
+        eq(schema.storyCollaborators.userId, userId)
+      )
+    )
+    .limit(1)
+    .get();
+  return row ? (row.role as CollaboratorRole) : null;
+}
+
+export function listCollaboratorStoryIds(userId: string): string[] {
+  const rows = orm
+    .select({ storyId: schema.storyCollaborators.storyId })
+    .from(schema.storyCollaborators)
+    .where(eq(schema.storyCollaborators.userId, userId))
+    .all();
+  return rows.map((r) => r.storyId);
+}
+
+export function listStoryCollaborators(storyId: string): StoryCollaboratorRecord[] {
+  const rows = orm
+    .select({
+      storyId: schema.storyCollaborators.storyId,
+      userId: schema.storyCollaborators.userId,
+      role: schema.storyCollaborators.role,
+      invitedBy: schema.storyCollaborators.invitedBy,
+      createdAt: schema.storyCollaborators.createdAt,
+      displayName: schema.users.displayName,
+      email: schema.users.email,
+      username: schema.users.username,
+    })
+    .from(schema.storyCollaborators)
+    .innerJoin(schema.users, eq(schema.storyCollaborators.userId, schema.users.id))
+    .where(eq(schema.storyCollaborators.storyId, storyId))
+    .orderBy(asc(schema.storyCollaborators.createdAt))
+    .all();
+
+  return rows.map((r) => ({
+    storyId: r.storyId,
+    userId: r.userId,
+    role: r.role as CollaboratorRole,
+    displayName: r.displayName?.trim() || r.username || r.email?.split('@')[0] || 'Collaborator',
+    email: r.email,
+    username: r.username,
+    invitedBy: r.invitedBy,
+    createdAt: r.createdAt,
+  }));
+}
+
+export function findUserByIdentifier(identifier: string): { id: string; displayName: string; email: string | null; username: string | null } | null {
+  const trimmed = identifier.trim().toLowerCase();
+  if (!trimmed) return null;
+  const row = orm
+    .select({
+      id: schema.users.id,
+      displayName: schema.users.displayName,
+      email: schema.users.email,
+      username: schema.users.username,
+    })
+    .from(schema.users)
+    .where(
+      or(
+        sql`LOWER(${schema.users.email}) = ${trimmed}`,
+        sql`LOWER(${schema.users.username}) = ${trimmed}`
+      )
+    )
+    .limit(1)
+    .get();
+  return row ?? null;
+}
+
+export function addStoryCollaborator(input: {
+  storyId: string;
+  userId: string;
+  role: CollaboratorRole;
+  invitedBy: string;
+}): StoryCollaboratorRecord | null {
+  const ts = nowIso();
+  orm
+    .insert(schema.storyCollaborators)
+    .values({
+      storyId: input.storyId,
+      userId: input.userId,
+      role: input.role,
+      invitedBy: input.invitedBy,
+      createdAt: ts,
+    })
+    .onConflictDoUpdate({
+      target: [schema.storyCollaborators.storyId, schema.storyCollaborators.userId],
+      set: { role: input.role },
+    })
+    .run();
+
+  return (
+    listStoryCollaborators(input.storyId).find((c) => c.userId === input.userId) ?? null
+  );
+}
+
+export function removeStoryCollaborator(storyId: string, userId: string): boolean {
+  const existing = orm
+    .select({ userId: schema.storyCollaborators.userId })
+    .from(schema.storyCollaborators)
+    .where(
+      and(
+        eq(schema.storyCollaborators.storyId, storyId),
+        eq(schema.storyCollaborators.userId, userId)
+      )
+    )
+    .limit(1)
+    .get();
+  if (!existing) return false;
+  orm
+    .delete(schema.storyCollaborators)
+    .where(
+      and(
+        eq(schema.storyCollaborators.storyId, storyId),
+        eq(schema.storyCollaborators.userId, userId)
+      )
+    )
+    .run();
+  return true;
+}
+
+export function createNotification(input: {
+  userId: string;
+  type: string;
+  title: string;
+  body: string;
+  linkPath: string;
+}): NotificationRecord {
+  const id = `nt_${crypto.randomBytes(10).toString('hex')}`;
+  const createdAt = nowIso();
+  orm
+    .insert(schema.notifications)
+    .values({
+      id,
+      userId: input.userId,
+      type: input.type,
+      title: input.title,
+      body: input.body,
+      linkPath: input.linkPath,
+      isRead: 0,
+      createdAt,
+    })
+    .run();
+
+  return {
+    id,
+    userId: input.userId,
+    type: input.type,
+    title: input.title,
+    body: input.body,
+    linkPath: input.linkPath,
+    isRead: false,
+    createdAt,
+  };
+}
+
+export function listUserNotifications(userId: string, limit = 30): {
+  items: NotificationRecord[];
+  unreadCount: number;
+} {
+  const rows = orm
+    .select()
+    .from(schema.notifications)
+    .where(eq(schema.notifications.userId, userId))
+    .orderBy(desc(schema.notifications.createdAt))
+    .limit(Math.max(1, Math.min(100, limit)))
+    .all();
+
+  const unreadRow = orm
+    .select({ cnt: count() })
+    .from(schema.notifications)
+    .where(
+      and(eq(schema.notifications.userId, userId), eq(schema.notifications.isRead, 0))
+    )
+    .get();
+
+  return {
+    items: rows.map((r) => ({
+      id: r.id,
+      userId: r.userId,
+      type: r.type,
+      title: r.title,
+      body: r.body,
+      linkPath: r.linkPath,
+      isRead: r.isRead === 1,
+      createdAt: r.createdAt,
+    })),
+    unreadCount: Number(unreadRow?.cnt ?? 0),
+  };
+}
+
+export function markNotificationRead(userId: string, notificationId: string): boolean {
+  const existing = orm
+    .select({ id: schema.notifications.id })
+    .from(schema.notifications)
+    .where(
+      and(
+        eq(schema.notifications.id, notificationId),
+        eq(schema.notifications.userId, userId)
+      )
+    )
+    .limit(1)
+    .get();
+  if (!existing) return false;
+  orm
+    .update(schema.notifications)
+    .set({ isRead: 1 })
+    .where(
+      and(
+        eq(schema.notifications.id, notificationId),
+        eq(schema.notifications.userId, userId)
+      )
+    )
+    .run();
+  return true;
+}
+
+export function markAllNotificationsRead(userId: string): void {
+  orm
+    .update(schema.notifications)
+    .set({ isRead: 1 })
+    .where(
+      and(eq(schema.notifications.userId, userId), eq(schema.notifications.isRead, 0))
+    )
+    .run();
+}
+
+export function getAuthorFollowStatus(
+  authorId: string,
+  followerUserId?: string | null
+): AuthorFollowStatus {
+  const cntRow = orm
+    .select({ cnt: count() })
+    .from(schema.authorFollows)
+    .where(eq(schema.authorFollows.authorUserId, authorId))
+    .get();
+
+  let following = false;
+  if (followerUserId) {
+    const existing = orm
+      .select({ followerUserId: schema.authorFollows.followerUserId })
+      .from(schema.authorFollows)
+      .where(
+        and(
+          eq(schema.authorFollows.followerUserId, followerUserId),
+          eq(schema.authorFollows.authorUserId, authorId)
+        )
+      )
+      .limit(1)
+      .get();
+    following = Boolean(existing);
+  }
+
+  return {
+    authorId,
+    following,
+    followerCount: Number(cntRow?.cnt ?? 0),
+  };
+}
+
+export function followAuthor(followerUserId: string, authorUserId: string): AuthorFollowStatus {
+  if (followerUserId !== authorUserId) {
+    orm
+      .insert(schema.authorFollows)
+      .values({
+        followerUserId,
+        authorUserId,
+        createdAt: nowIso(),
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+  return getAuthorFollowStatus(authorUserId, followerUserId);
+}
+
+export function unfollowAuthor(followerUserId: string, authorUserId: string): AuthorFollowStatus {
+  orm
+    .delete(schema.authorFollows)
+    .where(
+      and(
+        eq(schema.authorFollows.followerUserId, followerUserId),
+        eq(schema.authorFollows.authorUserId, authorUserId)
+      )
+    )
+    .run();
+  return getAuthorFollowStatus(authorUserId, followerUserId);
+}
+
+export function notifyAuthorFollowers(input: {
+  authorUserId: string;
+  title: string;
+  body: string;
+  linkPath: string;
+  type?: string;
+}): number {
+  const followers = orm
+    .select({ followerUserId: schema.authorFollows.followerUserId })
+    .from(schema.authorFollows)
+    .where(eq(schema.authorFollows.authorUserId, input.authorUserId))
+    .all();
+
+  for (const f of followers) {
+    createNotification({
+      userId: f.followerUserId,
+      type: input.type ?? 'new_chapter',
+      title: input.title,
+      body: input.body,
+      linkPath: input.linkPath,
+    });
+  }
+  return followers.length;
+}
+
+export function listScheduledChapters(
+  actor: { id: string; role: string }
+): ScheduledChapterItem[] {
+  const collabStoryIds = actor.role === 'admin' ? [] : listCollaboratorStoryIds(actor.id);
+
+  const storyWhere =
+    actor.role === 'admin'
+      ? undefined
+      : collabStoryIds.length > 0
+      ? or(
+          eq(schema.stories.ownerId, actor.id),
+          inArray(schema.stories.id, collabStoryIds)
+        )
+      : eq(schema.stories.ownerId, actor.id);
+
+  const rows = orm
+    .select({
+      chapterId: schema.chapters.id,
+      storyId: schema.chapters.storyId,
+      storyTitle: schema.stories.title,
+      chapterOrder: schema.chapters.chapterOrder,
+      title: schema.chapters.title,
+      isPublished: schema.chapters.isPublished,
+      scheduledPublishAt: schema.chapters.scheduledPublishAt,
+      reviewStatus: schema.chapters.reviewStatus,
+      reviewNotes: schema.chapters.reviewNotes,
+      updatedAt: schema.chapters.updatedAt,
+    })
+    .from(schema.chapters)
+    .innerJoin(schema.stories, eq(schema.chapters.storyId, schema.stories.id))
+    .where(storyWhere)
+    .orderBy(asc(schema.stories.title), asc(schema.chapters.chapterOrder))
+    .all();
+
+  return rows.map((r) => ({
+    chapterId: r.chapterId,
+    storyId: r.storyId,
+    storyTitle: r.storyTitle,
+    chapterOrder: r.chapterOrder,
+    title: r.title,
+    isPublished: r.isPublished === 1,
+    scheduledPublishAt: r.scheduledPublishAt,
+    reviewStatus: (r.reviewStatus as ChapterReviewStatus) || 'none',
+    reviewNotes: r.reviewNotes ?? '',
+    updatedAt: r.updatedAt,
+  }));
+}
+
+export function setChapterSchedule(
+  chapterId: string,
+  scheduledPublishAt: string | null
+): ScheduledChapterItem | null {
+  const existing = orm
+    .select({ id: schema.chapters.id, storyId: schema.chapters.storyId })
+    .from(schema.chapters)
+    .where(eq(schema.chapters.id, chapterId))
+    .limit(1)
+    .get();
+  if (!existing) return null;
+
+  orm
+    .update(schema.chapters)
+    .set({
+      scheduledPublishAt,
+      updatedAt: nowIso(),
+    })
+    .where(eq(schema.chapters.id, chapterId))
+    .run();
+
+  const row = orm
+    .select({
+      chapterId: schema.chapters.id,
+      storyId: schema.chapters.storyId,
+      storyTitle: schema.stories.title,
+      chapterOrder: schema.chapters.chapterOrder,
+      title: schema.chapters.title,
+      isPublished: schema.chapters.isPublished,
+      scheduledPublishAt: schema.chapters.scheduledPublishAt,
+      reviewStatus: schema.chapters.reviewStatus,
+      reviewNotes: schema.chapters.reviewNotes,
+      updatedAt: schema.chapters.updatedAt,
+    })
+    .from(schema.chapters)
+    .innerJoin(schema.stories, eq(schema.chapters.storyId, schema.stories.id))
+    .where(eq(schema.chapters.id, chapterId))
+    .limit(1)
+    .get();
+
+  if (!row) return null;
+  return {
+    ...row,
+    isPublished: row.isPublished === 1,
+    reviewStatus: (row.reviewStatus as ChapterReviewStatus) || 'none',
+    reviewNotes: row.reviewNotes ?? '',
+  };
+}
+
+export function updateChapterReview(
+  chapterId: string,
+  reviewStatus: ChapterReviewStatus,
+  reviewNotes: string
+): ScheduledChapterItem | null {
+  const existing = orm
+    .select({ id: schema.chapters.id })
+    .from(schema.chapters)
+    .where(eq(schema.chapters.id, chapterId))
+    .limit(1)
+    .get();
+  if (!existing) return null;
+
+  orm
+    .update(schema.chapters)
+    .set({
+      reviewStatus,
+      reviewNotes,
+      updatedAt: nowIso(),
+    })
+    .where(eq(schema.chapters.id, chapterId))
+    .run();
+
+  const row = orm
+    .select({
+      chapterId: schema.chapters.id,
+      storyId: schema.chapters.storyId,
+      storyTitle: schema.stories.title,
+      chapterOrder: schema.chapters.chapterOrder,
+      title: schema.chapters.title,
+      isPublished: schema.chapters.isPublished,
+      scheduledPublishAt: schema.chapters.scheduledPublishAt,
+      reviewStatus: schema.chapters.reviewStatus,
+      reviewNotes: schema.chapters.reviewNotes,
+      updatedAt: schema.chapters.updatedAt,
+    })
+    .from(schema.chapters)
+    .innerJoin(schema.stories, eq(schema.chapters.storyId, schema.stories.id))
+    .where(eq(schema.chapters.id, chapterId))
+    .limit(1)
+    .get();
+
+  if (!row) return null;
+  return {
+    ...row,
+    isPublished: row.isPublished === 1,
+    reviewStatus: (row.reviewStatus as ChapterReviewStatus) || 'none',
+    reviewNotes: row.reviewNotes ?? '',
+  };
+}
+
+export function publishDueScheduledChapters(nowIsoStr = nowIso()): Array<{
+  chapterId: string;
+  storyId: string;
+  storyTitle: string;
+  ownerId: string | null;
+  chapterTitle: string;
+}> {
+  const due = orm
+    .select({
+      chapterId: schema.chapters.id,
+      storyId: schema.chapters.storyId,
+      chapterTitle: schema.chapters.title,
+      storyTitle: schema.stories.title,
+      ownerId: schema.stories.ownerId,
+      scheduledPublishAt: schema.chapters.scheduledPublishAt,
+    })
+    .from(schema.chapters)
+    .innerJoin(schema.stories, eq(schema.chapters.storyId, schema.stories.id))
+    .where(
+      and(
+        eq(schema.chapters.isPublished, 0),
+        sql`${schema.chapters.scheduledPublishAt} IS NOT NULL`,
+        sql`${schema.chapters.scheduledPublishAt} <= ${nowIsoStr}`
+      )
+    )
+    .all();
+
+  if (due.length === 0) return [];
+
+  for (const item of due) {
+    orm
+      .update(schema.chapters)
+      .set({
+        isPublished: 1,
+        scheduledPublishAt: null,
+        updatedAt: nowIsoStr,
+      })
+      .where(eq(schema.chapters.id, item.chapterId))
+      .run();
+
+    // Ensure story is marked published if it was a draft
+    orm
+      .update(schema.stories)
+      .set({
+        isPublished: 1,
+        status: 'published',
+        updatedAt: nowIsoStr,
+      })
+      .where(
+        and(eq(schema.stories.id, item.storyId), eq(schema.stories.status, 'draft'))
+      )
+      .run();
+
+    if (item.ownerId) {
+      notifyAuthorFollowers({
+        authorUserId: item.ownerId,
+        type: 'scheduled_publish',
+        title: `New chapter in ${item.storyTitle}`,
+        body: `"${item.chapterTitle}" is now live.`,
+        linkPath: `/story/${item.storyId}/chapter/${item.chapterId}`,
+      });
+    }
+  }
+
+  return due.map((d) => ({
+    chapterId: d.chapterId,
+    storyId: d.storyId,
+    storyTitle: d.storyTitle,
+    ownerId: d.ownerId,
+    chapterTitle: d.chapterTitle,
+  }));
+}
+
+export function getAuthorAnalytics(
+  actor: { id: string; role: string }
+): AuthorAnalyticsOverview {
+  const collabStoryIds = actor.role === 'admin' ? [] : listCollaboratorStoryIds(actor.id);
+  const storyWhere =
+    actor.role === 'admin'
+      ? undefined
+      : collabStoryIds.length > 0
+      ? or(
+          eq(schema.stories.ownerId, actor.id),
+          inArray(schema.stories.id, collabStoryIds)
+        )
+      : eq(schema.stories.ownerId, actor.id);
+
+  const storyRows = orm
+    .select({
+      id: schema.stories.id,
+      title: schema.stories.title,
+      status: schema.stories.status,
+      ownerId: schema.stories.ownerId,
+    })
+    .from(schema.stories)
+    .where(storyWhere)
+    .orderBy(desc(schema.stories.updatedAt))
+    .all();
+
+  if (storyRows.length === 0) {
+    return {
+      totalStories: 0,
+      totalViews: 0,
+      totalLikes: 0,
+      totalDislikes: 0,
+      followersCount: 0,
+      overallCompletionRatePct: 0,
+      stories: [],
+    };
+  }
+
+  const storyIds = storyRows.map((s) => s.id);
+  const chapterRows = orm
+    .select({
+      id: schema.chapters.id,
+      storyId: schema.chapters.storyId,
+      chapterOrder: schema.chapters.chapterOrder,
+      title: schema.chapters.title,
+      isPublished: schema.chapters.isPublished,
+    })
+    .from(schema.chapters)
+    .where(inArray(schema.chapters.storyId, storyIds))
+    .orderBy(asc(schema.chapters.chapterOrder))
+    .all();
+
+  const chViewsRows = orm
+    .select({
+      chapterId: schema.chapterViews.chapterId,
+      cnt: count(),
+    })
+    .from(schema.chapterViews)
+    .where(inArray(schema.chapterViews.storyId, storyIds))
+    .groupBy(schema.chapterViews.chapterId)
+    .all();
+  const chViewsMap = new Map(chViewsRows.map((r) => [r.chapterId, Number(r.cnt)]));
+
+  const chReactsRows = orm
+    .select({
+      chapterId: schema.chapterReactions.chapterId,
+      reaction: schema.chapterReactions.reaction,
+      cnt: count(),
+    })
+    .from(schema.chapterReactions)
+    .where(inArray(schema.chapterReactions.storyId, storyIds))
+    .groupBy(schema.chapterReactions.chapterId, schema.chapterReactions.reaction)
+    .all();
+  const chLikesMap = new Map<string, number>();
+  const chDislikesMap = new Map<string, number>();
+  for (const r of chReactsRows) {
+    if (r.reaction === 'like') chLikesMap.set(r.chapterId, Number(r.cnt));
+    else if (r.reaction === 'dislike') chDislikesMap.set(r.chapterId, Number(r.cnt));
+  }
+
+  const readEventRows = orm
+    .select({
+      chapterId: schema.chapterReadEvents.chapterId,
+      maxScrollPct: schema.chapterReadEvents.maxScrollPct,
+      completed: schema.chapterReadEvents.completed,
+    })
+    .from(schema.chapterReadEvents)
+    .where(inArray(schema.chapterReadEvents.storyId, storyIds))
+    .all();
+  const readEventMap = new Map<string, { total: number; completed: number; scrollSum: number }>();
+  for (const ev of readEventRows) {
+    const prev = readEventMap.get(ev.chapterId) ?? { total: 0, completed: 0, scrollSum: 0 };
+    prev.total += 1;
+    if (ev.completed === 1) prev.completed += 1;
+    prev.scrollSum += ev.maxScrollPct;
+    readEventMap.set(ev.chapterId, prev);
+  }
+
+  const stViewsRows = orm
+    .select({ storyId: schema.storyViews.storyId, cnt: count() })
+    .from(schema.storyViews)
+    .where(inArray(schema.storyViews.storyId, storyIds))
+    .groupBy(schema.storyViews.storyId)
+    .all();
+  const stViewsMap = new Map(stViewsRows.map((r) => [r.storyId, Number(r.cnt)]));
+
+  const stReactsRows = orm
+    .select({
+      storyId: schema.storyReactions.storyId,
+      reaction: schema.storyReactions.reaction,
+      cnt: count(),
+    })
+    .from(schema.storyReactions)
+    .where(inArray(schema.storyReactions.storyId, storyIds))
+    .groupBy(schema.storyReactions.storyId, schema.storyReactions.reaction)
+    .all();
+  const stLikesMap = new Map<string, number>();
+  const stDislikesMap = new Map<string, number>();
+  for (const r of stReactsRows) {
+    if (r.reaction === 'like') stLikesMap.set(r.storyId, Number(r.cnt));
+    else if (r.reaction === 'dislike') stDislikesMap.set(r.storyId, Number(r.cnt));
+  }
+
+  const myFollowersRow = orm
+    .select({ cnt: count() })
+    .from(schema.authorFollows)
+    .where(eq(schema.authorFollows.authorUserId, actor.id))
+    .get();
+  const followersCount = Number(myFollowersRow?.cnt ?? 0);
+
+  const chaptersByStory = new Map<string, typeof chapterRows>();
+  for (const ch of chapterRows) {
+    const list = chaptersByStory.get(ch.storyId) ?? [];
+    list.push(ch);
+    chaptersByStory.set(ch.storyId, list);
+  }
+
+  let totalViews = 0;
+  let totalLikes = 0;
+  let totalDislikes = 0;
+  let allReached = 0;
+  let allCompleted = 0;
+
+  const storiesSummary: StoryAnalyticsSummary[] = storyRows.map((st) => {
+    const stChapters = chaptersByStory.get(st.id) ?? [];
+    let stReached = 0;
+    let stCompleted = 0;
+
+    const chapterSummaries: ChapterAnalyticsRow[] = stChapters.map((ch) => {
+      const ev = readEventMap.get(ch.id) ?? { total: 0, completed: 0, scrollSum: 0 };
+      const completionRatePct = ev.total > 0 ? Math.round((ev.completed / ev.total) * 100) : 0;
+      const avgScrollPct = ev.total > 0 ? Math.round(ev.scrollSum / ev.total) : 0;
+      stReached += ev.total;
+      stCompleted += ev.completed;
+      return {
+        chapterId: ch.id,
+        chapterOrder: ch.chapterOrder,
+        title: ch.title,
+        isPublished: ch.isPublished === 1,
+        views: chViewsMap.get(ch.id) ?? 0,
+        likes: chLikesMap.get(ch.id) ?? 0,
+        dislikes: chDislikesMap.get(ch.id) ?? 0,
+        readersReached: ev.total,
+        readersCompleted: ev.completed,
+        completionRatePct,
+        avgScrollPct,
+      };
+    });
+
+    const views = stViewsMap.get(st.id) ?? 0;
+    const likes = stLikesMap.get(st.id) ?? 0;
+    const dislikes = stDislikesMap.get(st.id) ?? 0;
+    totalViews += views;
+    totalLikes += likes;
+    totalDislikes += dislikes;
+    allReached += stReached;
+    allCompleted += stCompleted;
+
+    return {
+      storyId: st.id,
+      title: st.title,
+      status: st.status as StoryStatus,
+      totalViews: views,
+      totalLikes: likes,
+      totalDislikes: dislikes,
+      followersCount,
+      avgCompletionRatePct: stReached > 0 ? Math.round((stCompleted / stReached) * 100) : 0,
+      chapters: chapterSummaries,
+    };
+  });
+
+  return {
+    totalStories: storyRows.length,
+    totalViews,
+    totalLikes,
+    totalDislikes,
+    followersCount,
+    overallCompletionRatePct: allReached > 0 ? Math.round((allCompleted / allReached) * 100) : 0,
+    stories: storiesSummary,
+  };
+}
+
 
