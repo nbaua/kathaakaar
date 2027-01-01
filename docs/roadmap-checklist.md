@@ -128,31 +128,31 @@ Goal: Introduce lightweight, zero-native-addon **Drizzle ORM** over the existing
 Goal: Deepen day-to-day reading engagement with translation, personal library tools, discussions, and reading habits.
 
 ### 2.1 In-Chapter Translation
-- [ ] Feature-flagged via `enableTranslation` site setting.
-- [ ] Client utility `src/utils/translator.ts`:
+- [x] Feature-flagged via `enableTranslation` site setting.
+- [x] Client utility `src/utils/translator.ts`:
   - Detect browser support for Chrome's built-in `Translator` API (`'Translator' in self`).
   - Support translating chapter prose on-device (e.g., Hindi/Tamil/etc. → English) with progress indicator and instant toggle back to Original.
-- [ ] Optional server fallback route `POST /api/chapters/:id/translate` (cached by `chapterId + targetLang + contentHash` in SQLite `chapter_translations` table, using configured AI provider when browser API is unavailable).
-- [ ] ReaderView toggle button near the top header (`Translate` → target language picker → `Show original`).
+- [x] Optional server fallback route `POST /api/chapters/:id/translate` (cached by `chapterId + targetLang + contentHash` in SQLite `chapter_translations` table, using configured AI provider when browser API is unavailable).
+- [x] ReaderView toggle button near the top header (`Translate` → target language picker → `Show original`).
 
 ### 2.2 Bookshelves, Bookmarks & Highlights
-- [ ] Define new tables in `server/schema.ts` (Drizzle ORM) and query via `orm` (mirroring `CREATE TABLE IF NOT EXISTS` bootstrap until migrations fully replace manual DDL):
+- [x] Define new tables in `server/schema.ts` (Drizzle ORM) and query via `orm` (mirroring `CREATE TABLE IF NOT EXISTS` bootstrap until migrations fully replace manual DDL):
   - `user_bookshelves` (`user_id`, `story_id`, `shelf` [`want_to_read` | `reading` | `favorites`], `created_at`)
   - `user_bookmarks` (`id`, `user_id`, `story_id`, `chapter_id`, `paragraph_index`, `snippet`, `note`, `created_at`)
   - `user_highlights` (`id`, `user_id`, `story_id`, `chapter_id`, `start_offset`, `end_offset`, `text`, `color`, `note`, `created_at`)
-- [ ] Backend CRUD routes under `/api/account/bookshelf`, `/api/account/bookmarks`, `/api/account/highlights`.
-- [ ] UI integration: Save-to-Shelf button on story cards/reader, bookmark toggle per chapter, "My Library" section/tabs in Account Profile modal or Library filter.
+- [x] Backend CRUD routes under `/api/account/bookshelf`, `/api/account/bookmarks`, `/api/account/highlights`.
+- [x] UI integration: Save-to-Shelf button on story cards/reader, bookmark toggle per chapter, "My Library" section/tabs in Account Profile modal or Library filter.
 
 ### 2.3 Chapter Comments & Reader Discussions
-- [ ] Feature-flagged via `enableComments` site setting.
-- [ ] Add `chapter_comments` table in `server/schema.ts` (Drizzle ORM) and query via `orm` (`id`, `story_id`, `chapter_id`, `user_id`, `parent_id`, `body`, `status` [`visible` | `hidden` | `deleted`], `created_at`, `updated_at`).
-- [ ] Backend routes: `GET /api/chapters/:id/comments`, `POST /api/chapters/:id/comments`, `DELETE /api/comments/:id` (owner/author/admin), `POST /api/comments/:id/report` (links into Phase 1 moderation queue!).
-- [ ] Clean, collapsible end-of-chapter discussion panel in `ReaderView` with one-level replies, author badge, and report/delete actions.
+- [x] Feature-flagged via `enableComments` site setting.
+- [x] Add `chapter_comments` table in `server/schema.ts` (Drizzle ORM) and query via `orm` (`id`, `story_id`, `chapter_id`, `user_id`, `parent_id`, `body`, `status` [`visible` | `hidden` | `deleted`], `created_at`, `updated_at`).
+- [x] Backend routes: `GET /api/chapters/:id/comments`, `POST /api/chapters/:id/comments`, `DELETE /api/comments/:id` (owner/author/admin), `POST /api/comments/:id/report` (links into Phase 1 moderation queue!).
+- [x] Clean, collapsible end-of-chapter discussion panel in `ReaderView` with one-level replies, author badge, and report/delete actions.
 
 ### 2.4 Reading Streaks, Stats & Goals
-- [ ] Add `reading_activity_days` table in `server/schema.ts` (Drizzle ORM) and query via `orm` (`user_id`, `activity_date`, `chapters_read`, `words_read`, `minutes_estimated`) updated automatically when chapters are marked read or progress advances.
-- [ ] Compute current streak, longest streak, monthly chapters read, total words read, top genres/languages.
-- [ ] Display compact Reading Stats & optional monthly chapter goal inside Account Profile modal and Library greeting shelf.
+- [x] Add `reading_activity_days` table in `server/schema.ts` (Drizzle ORM) and query via `orm` (`user_id`, `activity_date`, `chapters_read`, `words_read`, `minutes_estimated`) updated automatically when chapters are marked read or progress advances.
+- [x] Compute current streak, longest streak, monthly chapters read, total words read, top genres/languages.
+- [x] Display compact Reading Stats & optional monthly chapter goal inside Account Profile modal and Library greeting shelf.
 
 ---
 
@@ -188,12 +188,12 @@ Goal: Give writers a dedicated studio hub (`/author/*`) with analytics, scheduli
 ---
 
 ## Cross-Cutting Verification Checklist (Run After Every Phase)
-- [x] `npm run lint` (`tsc --noEmit`) passes cleanly. *(Phase 0 & Phase 1 verified)*
-- [x] `npm run build` (`vite build`) succeeds cleanly. *(Phase 0 & Phase 1 verified)*
-- [x] `npm run test:e2e` passes all existing + newly added Playwright tests against isolated SQLite snapshot. *(Phase 0: 23/23; Phase 1: 4/4 in `07-phase1-admin-features.spec.ts` after fixing label locator, 27/27 total verified)*
-- [x] Real database (`data/kathaakaar.sqlite`) migrates cleanly with existing 36 stories / 126 chapters / 17 users preserved. *(Verified: 36 stories, 126 chapters, 17 users)*
-- [x] Check mobile viewport (`390x844`) for zero horizontal overflow on all new pages. *(Verified on Library, Reader, `/author/dashboard`, `/admin/moderation`, `/admin/promos`, `/admin/settings`, `/admin/logs`)*
-- [x] Keep `docs/roadmap-checklist.md` updated after each completed milestone. *(Updated after Phase 0 & Phase 1)*
+- [x] `npm run lint` (`tsc --noEmit`) passes cleanly. *(Phase 0, Phase 1 & Phase 2 verified)*
+- [x] `npm run build` (`vite build`) succeeds cleanly. *(Phase 0, Phase 1 & Phase 2 verified)*
+- [x] `npm run test:e2e` passes all existing + newly added Playwright tests against isolated SQLite snapshot. *(Phase 0: 23/23; Phase 1: 4/4, 27/27 total; Phase 2: 4/4 in `08-phase2-reader-features.spec.ts`)*
+- [x] Real database (`data/kathaakaar.sqlite`) migrates cleanly with existing 36 stories / 126 chapters / 17 users preserved. *(Verified: 36 stories, 126 chapters, 17 users + 6 new Phase 2 tables)*
+- [x] Check mobile viewport (`390x844`) for zero horizontal overflow on all new pages. *(Verified on Library, Reader with Phase 2 controls, `/author/dashboard`, `/admin/moderation`, `/admin/promos`, `/admin/settings`, `/admin/logs`)*
+- [x] Keep `docs/roadmap-checklist.md` updated after each completed milestone. *(Updated after Phase 0, Phase 1 & Phase 2)*
 
 ---
 

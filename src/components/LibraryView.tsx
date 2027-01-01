@@ -9,6 +9,7 @@ import {
   Crown,
   Eye,
   EyeOff,
+  Flame,
   Heart,
   Lock,
   Plus,
@@ -23,7 +24,7 @@ import { AuthorTooltip } from './AuthorTooltip';
 import { CoverImage } from './CoverImage';
 import { getStoryReadProgress } from '../utils/recentReads';
 import type { ReadStateMap, RecentReadEntry } from '../utils/recentReads';
-import type { AccessTier, Story, StoryStatus } from '../types';
+import type { AccessTier, BookshelfType, ReadingStats, Story, StoryStatus } from '../types';
 
 interface LibraryViewProps {
   stories: Story[];
@@ -34,6 +35,8 @@ interface LibraryViewProps {
   isAuthenticated: boolean;
   recentReads?: RecentReadEntry[];
   readState?: ReadStateMap;
+  bookshelves?: Record<string, BookshelfType>;
+  readingStats?: ReadingStats | null;
   onToggleStoryRead?: (storyId: string, nextIsRead: boolean) => void;
   onRequestSignIn?: (reason?: string) => void;
   onOpenStory: (storyId: string, chapterId?: string) => void;
@@ -70,6 +73,8 @@ export function LibraryView({
   isAuthenticated,
   recentReads = [],
   readState = {},
+  bookshelves = {},
+  readingStats = null,
   onToggleStoryRead,
   onRequestSignIn,
   onOpenStory,
@@ -157,6 +162,7 @@ export function LibraryView({
   const [tierFilter, setTierFilter] = useState<'' | AccessTier>('');
   const [publicationFilter, setPublicationFilter] = useState<'' | StoryStatus>('');
   const [readFilter, setReadFilter] = useState<ReadFilterOption>('');
+  const [shelfFilter, setShelfFilter] = useState<'' | BookshelfType>('');
   const [sortBy, setSortBy] = useState<SortOption>('newest');
   const [page, setPage] = useState(1);
 
@@ -168,6 +174,7 @@ export function LibraryView({
   useEffect(() => {
     if (!isAuthenticated) {
       setReadFilter('');
+      setShelfFilter('');
       setSortBy((prev) => (prev === 'unread' ? 'newest' : prev));
     }
   }, [isAuthenticated]);
@@ -248,6 +255,9 @@ export function LibraryView({
         if (readFilter === 'read' && !read) return false;
         if (readFilter === 'unread' && read) return false;
       }
+      if (isAuthenticated && shelfFilter) {
+        if (bookshelves[s.id] !== shelfFilter) return false;
+      }
       if (q) {
         const hay = `${s.title} ${s.authorName ?? ''} ${s.synopsis} ${s.genre ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -296,6 +306,8 @@ export function LibraryView({
     tierFilter,
     publicationFilter,
     readFilter,
+    shelfFilter,
+    bookshelves,
     readState,
     sortBy,
   ]);
@@ -306,12 +318,13 @@ export function LibraryView({
       languageFilter ||
       tierFilter ||
       publicationFilter ||
-      (isAuthenticated && readFilter)
+      (isAuthenticated && readFilter) ||
+      (isAuthenticated && shelfFilter)
   );
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, genreFilter, languageFilter, tierFilter, publicationFilter, readFilter, sortBy]);
+  }, [searchQuery, genreFilter, languageFilter, tierFilter, publicationFilter, readFilter, shelfFilter, sortBy]);
 
   const totalPages = Math.max(1, Math.ceil(filteredStories.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -327,6 +340,7 @@ export function LibraryView({
     setTierFilter('');
     setPublicationFilter('');
     setReadFilter('');
+    setShelfFilter('');
     setSortBy('newest');
     setPage(1);
   };
@@ -479,6 +493,24 @@ export function LibraryView({
               Continue Reading
             </h2>
           </div>
+          {readingStats && (
+            <div
+              className="mb-4 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-[#11161D]"
+              data-testid="library-streak-strip"
+            >
+              <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-400">
+                <Flame className="h-3.5 w-3.5" />
+                {readingStats.currentStreak} day streak
+              </span>
+              <span className="text-slate-600 dark:text-slate-300">
+                <strong className="font-mono">{readingStats.monthlyChaptersRead}</strong> /{' '}
+                <strong className="font-mono">{readingStats.monthlyGoal}</strong> chapters this month
+              </span>
+              <span className="text-slate-500 dark:text-slate-400">
+                {readingStats.totalWordsRead.toLocaleString()} words read
+              </span>
+            </div>
+          )}
           <div className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
             {resumeItems.map(({ entry, story, readCount, totalCount, pct }) => (
               <button
@@ -622,6 +654,21 @@ export function LibraryView({
                 <option value="">All status</option>
                 <option value="unread">Unread</option>
                 <option value="read">Read</option>
+              </select>
+            )}
+
+            {isAuthenticated && (
+              <select
+                value={shelfFilter}
+                onChange={(e) => setShelfFilter(e.target.value as '' | BookshelfType)}
+                aria-label="Filter by bookshelf"
+                data-testid="library-shelf-filter"
+                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <option value="">All shelves</option>
+                <option value="want_to_read">Want to Read</option>
+                <option value="reading">Reading</option>
+                <option value="favorites">Favorites</option>
               </select>
             )}
 

@@ -8,9 +8,12 @@ import type {
   AuditLogRecord,
   AuthUser,
   BillingPlans,
+  BookshelfEntry,
+  BookshelfType,
   BrainstormPath,
   CancellationQuote,
   Chapter,
+  ChapterComment,
   ChapterKind,
   ChapterRevision,
   ContentReportRecord,
@@ -20,6 +23,7 @@ import type {
   EngagementStats,
   ExpansionDepth,
   GenerationAction,
+  HighlightColor,
   OpenRouterConfigState,
   OpenRouterModelOption,
   OutlineItem,
@@ -30,6 +34,7 @@ import type {
   PromoValidationResult,
   ReactionType,
   ReadingProgress,
+  ReadingStats,
   ReportReason,
   ReportStatus,
   SavedPrompt,
@@ -41,6 +46,9 @@ import type {
   SubscriptionPayment,
   SubscriptionPlan,
   TargetAudience,
+  TranslationResult,
+  UserBookmark,
+  UserHighlight,
   UserRole,
   WritingStyle,
 } from './types';
@@ -900,4 +908,122 @@ export const api = {
     request<{ deleted: boolean }>(`/api/admin/promos/${encodeURIComponent(promoId)}`, {
       method: 'DELETE',
     }),
+
+  // ---------- Phase 2: Reader Experience & Retention ----------
+
+  translateChapter: (chapterId: string, targetLang: string) =>
+    request<{ translation: TranslationResult }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/translate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ targetLang }),
+      }
+    ),
+
+  getBookshelf: () => request<{ entries: BookshelfEntry[] }>('/api/account/bookshelf'),
+
+  setStoryShelf: (storyId: string, shelf: BookshelfType) =>
+    request<{ storyId: string; shelf: BookshelfType }>(
+      `/api/account/bookshelf/${encodeURIComponent(storyId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ shelf }),
+      }
+    ),
+
+  removeStoryShelf: (storyId: string) =>
+    request<{ storyId: string; shelf: null }>(
+      `/api/account/bookshelf/${encodeURIComponent(storyId)}`,
+      { method: 'DELETE' }
+    ),
+
+  getBookmarks: (chapterId?: string) => {
+    const qs = chapterId ? `?chapterId=${encodeURIComponent(chapterId)}` : '';
+    return request<{ bookmarks: UserBookmark[] }>(`/api/account/bookmarks${qs}`);
+  },
+
+  createBookmark: (payload: {
+    storyId: string;
+    chapterId: string;
+    paragraphIndex?: number;
+    snippet?: string;
+    note?: string;
+  }) =>
+    request<{ bookmark: UserBookmark }>('/api/account/bookmarks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteBookmark: (bookmarkId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/account/bookmarks/${encodeURIComponent(bookmarkId)}`,
+      { method: 'DELETE' }
+    ),
+
+  getHighlights: (chapterId?: string) => {
+    const qs = chapterId ? `?chapterId=${encodeURIComponent(chapterId)}` : '';
+    return request<{ highlights: UserHighlight[] }>(`/api/account/highlights${qs}`);
+  },
+
+  createHighlight: (payload: {
+    storyId: string;
+    chapterId: string;
+    startOffset?: number;
+    endOffset?: number;
+    text: string;
+    color?: HighlightColor;
+    note?: string;
+  }) =>
+    request<{ highlight: UserHighlight }>('/api/account/highlights', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteHighlight: (highlightId: string) =>
+    request<{ deleted: boolean }>(
+      `/api/account/highlights/${encodeURIComponent(highlightId)}`,
+      { method: 'DELETE' }
+    ),
+
+  getReadingStats: () => request<{ stats: ReadingStats }>('/api/account/reading-stats'),
+
+  updateReadingGoal: (monthlyGoal: number) =>
+    request<{ monthlyGoal: number; stats: ReadingStats }>('/api/account/reading-goal', {
+      method: 'PUT',
+      body: JSON.stringify({ monthlyGoal }),
+    }),
+
+  getChapterComments: (chapterId: string) =>
+    request<{ comments: ChapterComment[]; enabled: boolean }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/comments`
+    ),
+
+  createChapterComment: (
+    chapterId: string,
+    payload: { body: string; parentId?: string | null }
+  ) =>
+    request<{ comment: ChapterComment }>(
+      `/api/chapters/${encodeURIComponent(chapterId)}/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteComment: (commentId: string) =>
+    request<{ deleted: boolean }>(`/api/comments/${encodeURIComponent(commentId)}`, {
+      method: 'DELETE',
+    }),
+
+  reportComment: (
+    commentId: string,
+    payload: { reason: ReportReason; details?: string }
+  ) =>
+    request<{ report: ContentReportRecord }>(
+      `/api/comments/${encodeURIComponent(commentId)}/report`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 };

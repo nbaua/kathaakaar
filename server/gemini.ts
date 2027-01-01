@@ -927,3 +927,72 @@ export async function generateBookOutline(params: {
   }
   return items;
 }
+
+export async function translateChapterText(params: {
+  title: string;
+  content: string;
+  targetLang: string;
+  model: string;
+  openRouterApiKey?: string;
+}): Promise<{ translatedTitle: string; translatedContent: string }> {
+  const { title, content, targetLang, model, openRouterApiKey } = params;
+
+  const systemInstruction = [
+    `You are a literary translator for KathaaKaar.`,
+    `Translate the chapter title and body faithfully into ${targetLang}.`,
+    `Preserve paragraph breaks, Markdown formatting (**bold**, *italic*, <u>underline</u>), dialogue punctuation, character names, and emotional tone.`,
+    `Do NOT translate SVG code blocks or inline data URIs if present — keep them intact verbatim.`,
+    `Return ONLY valid JSON with keys "translatedTitle" and "translatedContent".`,
+  ].join('\n');
+
+  const input = `Title:\n${title}\n\nChapter Body:\n${content}`;
+
+  const outputText = await invokeTextModel({
+    model,
+    systemInstruction,
+    input,
+    timeoutMs: 60_000,
+    maxRetries: 2,
+    thinkingLevel: 'low',
+    openRouterApiKey,
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        translatedTitle: { type: 'string' },
+        translatedContent: { type: 'string' },
+      },
+      required: ['translatedTitle', 'translatedContent'],
+    },
+  });
+
+  if (!outputText) {
+    throw new AIError(
+      'Translation service returned an empty response. Please try again.',
+      502,
+      'EMPTY_RESPONSE',
+      true
+    );
+  }
+
+  const parsed = parseJsonObject(outputText);
+  const translatedTitle =
+    typeof parsed.translatedTitle === 'string' && parsed.translatedTitle.trim()
+      ? parsed.translatedTitle.trim()
+      : title;
+  const translatedContent =
+    typeof parsed.translatedContent === 'string' && parsed.translatedContent.trim()
+      ? parsed.translatedContent.trim()
+      : '';
+
+  if (!translatedContent) {
+    throw new AIError(
+      'Translation returned empty content. Please try again.',
+      502,
+      'INVALID_RESPONSE',
+      true
+    );
+  }
+
+  return { translatedTitle, translatedContent };
+}
+

@@ -1,13 +1,47 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Check, Crown, Flag, Lock } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  Bookmark,
+  BookmarkCheck,
+  Check,
+  Crown,
+  Flag,
+  Highlighter,
+  Languages,
+  Loader2,
+  Lock,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
 import { formatPrice } from '../types';
-import type { AccessTier, BillingPlans, Chapter, ReactionType } from '../types';
+import type {
+  AccessTier,
+  AuthUser,
+  BillingPlans,
+  BookshelfType,
+  Chapter,
+  HighlightColor,
+  ReactionType,
+  UserBookmark,
+  UserHighlight,
+} from '../types';
 import type { ReaderPreferences } from '../hooks/useReadAloud';
+import { TRANSLATION_LANGUAGES, translateWithBrowser } from '../utils/translator';
 import { ReactionBar } from './ReactionBar';
 import { RichTextView } from './RichTextView';
+import { ChapterCommentsPanel } from './ChapterCommentsPanel';
 
 interface ReaderViewProps {
   chapter: Chapter;
+  storyId?: string;
+  storyLanguage?: string;
+  storyOwnerId?: string | null;
+  currentUser?: AuthUser | null;
+  currentShelf?: BookshelfType | null;
+  onSetShelf?: (shelf: BookshelfType | null) => void;
   accessTier: AccessTier;
   freeChapterCount: number;
   hasCustomFreeSelection?: boolean;
@@ -27,6 +61,8 @@ interface ReaderViewProps {
   onRequestSignIn: (reason?: string) => void;
   onRequestSubscribe?: (initialPlan?: 'monthly' | 'yearly') => void;
   enableReports?: boolean;
+  enableTranslation?: boolean;
+  enableComments?: boolean;
   onReportIssue?: () => void;
 }
 
@@ -53,6 +89,12 @@ const LINE_SPACING_CLASSES: Record<ReaderPreferences['lineSpacing'], string> = {
 
 export function ReaderView({
   chapter,
+  storyId,
+  storyLanguage = 'English',
+  storyOwnerId = null,
+  currentUser = null,
+  currentShelf = null,
+  onSetShelf,
   accessTier,
   freeChapterCount,
   hasCustomFreeSelection = false,
@@ -72,6 +114,8 @@ export function ReaderView({
   onRequestSignIn,
   onRequestSubscribe,
   enableReports = true,
+  enableTranslation = true,
+  enableComments = true,
   onReportIssue,
 }: ReaderViewProps) {
   const scrollRef = useRef<HTMLElement | null>(null);
@@ -80,6 +124,199 @@ export function ReaderView({
   const lastChapterIdRef = useRef<string | null>(null);
   const onScrollProgressChangeRef = useRef(onScrollProgressChange);
   const onRestoreAppliedRef = useRef(onRestoreApplied);
+
+  // Translation state
+  const [translateTarget, setTranslateTarget] = useState('es');
+  const [translating, setTranslating] = useState(false);
+  const [translateProgress, setTranslateProgress] = useState(0);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const [translatedChapter, setTranslatedChapter] = useState<{
+    chapterId: string;
+    targetLang: string;
+    title: string;
+    content: string;
+    provider: string;
+  } | null>(null);
+
+  // Bookmarks & highlights state
+  const [bookmarks, setBookmarks] = useState<UserBookmark[]>([]);
+  const [highlights, setHighlights] = useState<UserHighlight[]>([]);
+  const [showSavedDrawer, setShowSavedDrawer] = useState(false);
+  const [showHighlightForm, setShowHighlightForm] = useState(false);
+  const [highlightText, setHighlightText] = useState('');
+  const [highlightColor, setHighlightColor] = useState<HighlightColor>('amber');
+  const [highlightNote, setHighlightNote] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+  const [toolNotice, setToolNotice] = useState<string | null>(null);
+
+  // Reset translation & load bookmarks/highlights when chapter changes
+  useEffect(() => {
+    setTranslatedChapter(null);
+    setTranslateError(null);
+    setTranslateProgress(0);
+    setShowHighlightForm(false);
+    setHighlightText('');
+    setHighlightNote('');
+    setToolNotice(null);
+
+    if (!isAuthenticated || chapter.isLocked) {
+      setBookmarks([]);
+      setHighlights([]);
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      api.getBookmarks(chapter.id).catch(() => ({ bookmarks: [] })),
+      api.getHighlights(chapter.id).catch(() => ({ highlights: [] })),
+    ]).then(([bm, hl]) => {
+      if (cancelled) return;
+      setBookmarks(bm.bookmarks);
+      setHighlights(hl.highlights);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [chapter.id, chapter.isLocked, isAuthenticated]);
+
+  const showTempNotice = (msg: string) => {
+    setToolNotice(msg);
+    window.setTimeout(() => setToolNotice((prev) => (prev === msg ? null : prev)), 3000);
+  };
+
+  const handleTranslate = async () => {
+    const langOption =
+      TRANSLATION_LANGUAGES.find((l) => l.code === translateTarget) ?? TRANSLATION_LANGUAGES[0];
+    setTranslating(true);
+    setTranslateError(null);
+    setTranslateProgress(10);
+    try {
+      const browserResult = await translateWithBrowser({
+        title: chapter.title,
+        content: chapter.content,
+        sourceLanguage: storyLanguage,
+        targetCode: langOption.code,
+        onProgress: (pct) => setTranslateProgress(Math.max(10, pct)),
+      });
+      if (browserResult) {
+        setTranslatedChapter({
+          chapterId: chapter.id,
+          targetLang: langOption.label,
+          title: browserResult.title,
+          content: browserResult.content,
+          provider: 'On-device',
+        });
+        setTranslateProgress(100);
+        return;
+      }
+
+      const { translation } = await api.translateChapter(chapter.id, langOption.label);
+      setTranslatedChapter({
+        chapterId: chapter.id,
+        targetLang: translation.targetLang,
+        title: translation.title,
+        content: translation.content,
+        provider: translation.cached ? 'Cached' : 'AI Translation',
+      });
+      setTranslateProgress(100);
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : 'Translation failed.');
+    } finally {
+      setTranslating(false);
+    }
+  };
+
+  const handleToggleBookmark = async () => {
+    if (!isAuthenticated || !storyId) {
+      onRequestSignIn('Sign in to bookmark chapters.');
+      return;
+    }
+    setSavingNote(true);
+    try {
+      if (bookmarks.length > 0) {
+        await api.deleteBookmark(bookmarks[0].id);
+        setBookmarks((prev) => prev.slice(1));
+        showTempNotice('Bookmark removed.');
+      } else {
+        const snippet = chapter.content.replace(/[#*_`>~]/g, '').trim().slice(0, 140);
+        const { bookmark } = await api.createBookmark({
+          storyId,
+          chapterId: chapter.id,
+          paragraphIndex: 0,
+          snippet,
+          note: '',
+        });
+        setBookmarks((prev) => [bookmark, ...prev]);
+        showTempNotice('Chapter bookmarked.');
+      }
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : 'Could not update bookmark.');
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleOpenHighlightForm = () => {
+    if (!isAuthenticated || !storyId) {
+      onRequestSignIn('Sign in to save highlights.');
+      return;
+    }
+    const sel = typeof window !== 'undefined' ? window.getSelection()?.toString().trim() ?? '' : '';
+    if (sel) {
+      setHighlightText(sel.slice(0, 1000));
+    }
+    setShowHighlightForm((prev) => !prev);
+  };
+
+  const handleSaveHighlight = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAuthenticated || !storyId) {
+      onRequestSignIn('Sign in to save highlights.');
+      return;
+    }
+    const trimmed = highlightText.trim();
+    if (!trimmed) return;
+    setSavingNote(true);
+    try {
+      const { highlight } = await api.createHighlight({
+        storyId,
+        chapterId: chapter.id,
+        text: trimmed,
+        color: highlightColor,
+        note: highlightNote.trim(),
+      });
+      setHighlights((prev) => [highlight, ...prev]);
+      setHighlightText('');
+      setHighlightNote('');
+      setShowHighlightForm(false);
+      setShowSavedDrawer(true);
+      showTempNotice('Highlight saved.');
+    } catch (err) {
+      setTranslateError(err instanceof Error ? err.message : 'Could not save highlight.');
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
+  const handleDeleteHighlight = async (id: string) => {
+    try {
+      await api.deleteHighlight(id);
+      setHighlights((prev) => prev.filter((h) => h.id !== id));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteBookmark = async (id: string) => {
+    try {
+      await api.deleteBookmark(id);
+      setBookmarks((prev) => prev.filter((b) => b.id !== id));
+    } catch {
+      // ignore
+    }
+  };
+
+  const activeTranslation =
+    translatedChapter && translatedChapter.chapterId === chapter.id ? translatedChapter : null;
 
   useEffect(() => {
     onScrollProgressChangeRef.current = onScrollProgressChange;
@@ -235,7 +472,7 @@ export function ReaderView({
           setRulerY(e.clientY);
         }}
         onMouseLeave={() => setRulerY(null)}
-        className="studio-scroll min-h-0 flex-1 overflow-y-auto px-5 py-10 select-none sm:px-8 lg:px-12 lg:py-12"
+        className="studio-scroll min-h-0 flex-1 overflow-y-auto px-5 py-10 sm:px-8 lg:px-12 lg:py-12"
       >
         <div
           className={`mx-auto ${MEASURE_CLASSES[prefs.measure]} rounded-xl border px-7 py-10 transition-colors sm:px-12 sm:py-14 ${sheetBg}`}
@@ -272,8 +509,287 @@ export function ReaderView({
               )}
             </div>
             <h1 className={`mt-2.5 font-display text-3xl font-semibold leading-tight tracking-tight text-balance sm:text-4xl ${isInk ? 'text-[#F4EFE6]' : 'text-slate-900 dark:text-slate-50'}`}>
-              {chapter.title}
+              {activeTranslation ? activeTranslation.title : chapter.title}
             </h1>
+
+            {/* Compact Reader Toolbar: Translation, Shelf, Bookmark, Highlight */}
+            {!chapter.isLocked && (
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                {onSetShelf && (
+                  <select
+                    aria-label="Save story to bookshelf"
+                    data-testid="reader-shelf-select"
+                    value={currentShelf ?? ''}
+                    onChange={(e) => {
+                      if (!isAuthenticated) {
+                        onRequestSignIn('Sign in to save stories to your bookshelves.');
+                        return;
+                      }
+                      const val = e.target.value as BookshelfType | '';
+                      onSetShelf(val === '' ? null : val);
+                    }}
+                    className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                      isInk
+                        ? 'border-[#33322C] bg-[#22221E] text-[#E5E0D5]'
+                        : 'border-slate-300/80 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                    }`}
+                  >
+                    <option value="">+ Save to shelf</option>
+                    <option value="want_to_read">Want to Read</option>
+                    <option value="reading">Reading</option>
+                    <option value="favorites">Favorites</option>
+                  </select>
+                )}
+
+                <button
+                  type="button"
+                  disabled={savingNote}
+                  onClick={handleToggleBookmark}
+                  data-testid="reader-bookmark-btn"
+                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    bookmarks.length > 0
+                      ? 'border-teal-600/50 bg-teal-50 text-teal-800 dark:border-teal-400/50 dark:bg-teal-950/40 dark:text-teal-200'
+                      : isInk
+                      ? 'border-[#33322C] bg-[#22221E] text-[#E5E0D5] hover:bg-[#2A2A24]'
+                      : 'border-slate-300/80 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {bookmarks.length > 0 ? (
+                    <BookmarkCheck className="h-3.5 w-3.5" />
+                  ) : (
+                    <Bookmark className="h-3.5 w-3.5" />
+                  )}
+                  {bookmarks.length > 0 ? 'Bookmarked' : 'Bookmark'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleOpenHighlightForm}
+                  data-testid="reader-highlight-btn"
+                  className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    isInk
+                      ? 'border-[#33322C] bg-[#22221E] text-[#E5E0D5] hover:bg-[#2A2A24]'
+                      : 'border-slate-300/80 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <Highlighter className="h-3.5 w-3.5" />
+                  Highlight
+                </button>
+
+                {(bookmarks.length > 0 || highlights.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSavedDrawer((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                      isInk
+                        ? 'border-[#33322C] bg-[#22221E] text-[#E5E0D5]'
+                        : 'border-slate-300/80 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                    }`}
+                  >
+                    Saved ({bookmarks.length + highlights.length})
+                  </button>
+                )}
+
+                {enableTranslation && (
+                  <div className="ml-auto flex flex-wrap items-center gap-1.5" data-testid="reader-translation-controls">
+                    <select
+                      aria-label="Translation target language"
+                      value={translateTarget}
+                      onChange={(e) => setTranslateTarget(e.target.value)}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-medium ${
+                        isInk
+                          ? 'border-[#33322C] bg-[#22221E] text-[#E5E0D5]'
+                          : 'border-slate-300/80 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
+                      }`}
+                    >
+                      {TRANSLATION_LANGUAGES.map((l) => (
+                        <option key={l.code} value={l.code}>
+                          {l.label}
+                        </option>
+                      ))}
+                    </select>
+                    {activeTranslation ? (
+                      <button
+                        type="button"
+                        onClick={() => setTranslatedChapter(null)}
+                        className="inline-flex items-center gap-1 rounded-md border border-teal-600/40 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-100 cursor-pointer dark:border-teal-400/40 dark:bg-teal-950/40 dark:text-teal-200"
+                      >
+                        <Languages className="h-3.5 w-3.5" />
+                        Show original
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={translating}
+                        onClick={handleTranslate}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                          isInk
+                            ? 'border-[#33322C] bg-[#22221E] text-[#E5E0D5] hover:bg-[#2A2A24]'
+                            : 'border-slate-300/80 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {translating ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Languages className="h-3.5 w-3.5" />
+                        )}
+                        {translating ? `Translating ${translateProgress}%` : 'Translate'}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTranslation && (
+              <p className="mt-2 text-[11px] text-teal-700 dark:text-teal-300">
+                Showing translation in {activeTranslation.targetLang} ({activeTranslation.provider}).
+              </p>
+            )}
+
+            {toolNotice && (
+              <p className="mt-2 text-[11px] font-medium text-teal-700 dark:text-teal-300">
+                {toolNotice}
+              </p>
+            )}
+
+            {translateError && (
+              <p className="mt-2 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                {translateError}
+              </p>
+            )}
+
+            {showHighlightForm && (
+              <form
+                onSubmit={handleSaveHighlight}
+                className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 dark:border-slate-700 dark:bg-slate-900/70"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    Save Highlight
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowHighlightForm(false)}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <textarea
+                  value={highlightText}
+                  onChange={(e) => setHighlightText(e.target.value)}
+                  rows={2}
+                  required
+                  placeholder="Select text in the chapter or paste a quote here..."
+                  className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {(['amber', 'teal', 'rose', 'sky'] as HighlightColor[]).map((c) => {
+                      const dot =
+                        c === 'amber'
+                          ? 'bg-amber-400'
+                          : c === 'teal'
+                          ? 'bg-teal-400'
+                          : c === 'rose'
+                          ? 'bg-rose-400'
+                          : 'bg-sky-400';
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => setHighlightColor(c)}
+                          aria-label={`Highlight color ${c}`}
+                          className={`h-5 w-5 rounded-full ${dot} cursor-pointer ${
+                            highlightColor === c ? 'ring-2 ring-slate-900 ring-offset-1 dark:ring-white' : ''
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="text"
+                    value={highlightNote}
+                    onChange={(e) => setHighlightNote(e.target.value)}
+                    placeholder="Optional note"
+                    className="min-w-[140px] flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingNote || !highlightText.trim()}
+                    className="rounded bg-teal-800 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-900 disabled:opacity-50 cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {showSavedDrawer && (bookmarks.length > 0 || highlights.length > 0) && (
+              <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3 space-y-2.5 dark:border-slate-700 dark:bg-slate-900/50">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Saved in this chapter
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSavedDrawer(false)}
+                    className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {bookmarks.map((bm) => (
+                  <div
+                    key={bm.id}
+                    className="flex items-start justify-between gap-2 rounded border border-slate-200 bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-teal-800 dark:text-teal-300">Bookmark</p>
+                      {bm.snippet && <p className="mt-0.5 truncate text-slate-600 dark:text-slate-400">{bm.snippet}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteBookmark(bm.id)}
+                      aria-label="Remove bookmark"
+                      className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {highlights.map((hl) => {
+                  const tint =
+                    hl.color === 'amber'
+                      ? 'border-l-amber-400'
+                      : hl.color === 'teal'
+                      ? 'border-l-teal-400'
+                      : hl.color === 'rose'
+                      ? 'border-l-rose-400'
+                      : 'border-l-sky-400';
+                  return (
+                    <div
+                      key={hl.id}
+                      className={`flex items-start justify-between gap-2 rounded border border-slate-200 border-l-4 ${tint} bg-white px-2.5 py-2 text-xs dark:border-slate-700 dark:bg-slate-950`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-slate-800 dark:text-slate-200">“{hl.text}”</p>
+                        {hl.note && <p className="mt-0.5 text-[11px] text-slate-500">{hl.note}</p>}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteHighlight(hl.id)}
+                        aria-label="Remove highlight"
+                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </header>
 
           {chapter.isLocked ? (
@@ -321,7 +837,7 @@ export function ReaderView({
             </div>
           ) : (
             <RichTextView
-              content={chapter.content}
+              content={activeTranslation ? activeTranslation.content : chapter.content}
               className={proseClasses}
               bareTypography
               dropCaps={prefs.dropCaps}
@@ -428,6 +944,16 @@ export function ReaderView({
               </span>
             )}
           </footer>
+
+          {!chapter.isLocked && enableComments && (
+            <ChapterCommentsPanel
+              chapterId={chapter.id}
+              storyOwnerId={storyOwnerId}
+              currentUser={currentUser}
+              enableReports={enableReports}
+              onRequireSignIn={() => onRequestSignIn('Sign in to comment on chapters.')}
+            />
+          )}
         </div>
       </article>
 

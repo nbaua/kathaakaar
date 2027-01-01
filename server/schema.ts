@@ -395,6 +395,138 @@ export const promoRedemptions = sqliteTable(
   ]
 );
 
+// ---------- Phase 2: Reader Experience & Retention ----------
+
+export const chapterTranslations = sqliteTable(
+  'chapter_translations',
+  {
+    id: text('id').primaryKey(),
+    chapterId: text('chapter_id')
+      .notNull()
+      .references(() => chapters.id, { onDelete: 'cascade' }),
+    targetLang: text('target_lang').notNull(),
+    contentHash: text('content_hash').notNull(),
+    translatedTitle: text('translated_title').notNull(),
+    translatedContent: text('translated_content').notNull(),
+    provider: text('provider').notNull().default('gemini'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('idx_chapter_translations_unique').on(
+      table.chapterId,
+      table.targetLang,
+      table.contentHash
+    ),
+  ]
+);
+
+export const userBookshelves = sqliteTable(
+  'user_bookshelves',
+  {
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    storyId: text('story_id')
+      .notNull()
+      .references(() => stories.id, { onDelete: 'cascade' }),
+    shelf: text('shelf').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.storyId] }),
+    index('idx_user_bookshelves_user').on(table.userId, table.shelf),
+  ]
+);
+
+export const userBookmarks = sqliteTable(
+  'user_bookmarks',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    storyId: text('story_id')
+      .notNull()
+      .references(() => stories.id, { onDelete: 'cascade' }),
+    chapterId: text('chapter_id')
+      .notNull()
+      .references(() => chapters.id, { onDelete: 'cascade' }),
+    paragraphIndex: integer('paragraph_index').notNull().default(0),
+    snippet: text('snippet').notNull().default(''),
+    note: text('note').notNull().default(''),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_user_bookmarks_user_created').on(table.userId, table.createdAt),
+    index('idx_user_bookmarks_user_chapter').on(table.userId, table.chapterId),
+  ]
+);
+
+export const userHighlights = sqliteTable(
+  'user_highlights',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    storyId: text('story_id')
+      .notNull()
+      .references(() => stories.id, { onDelete: 'cascade' }),
+    chapterId: text('chapter_id')
+      .notNull()
+      .references(() => chapters.id, { onDelete: 'cascade' }),
+    startOffset: integer('start_offset').notNull().default(0),
+    endOffset: integer('end_offset').notNull().default(0),
+    text: text('text').notNull(),
+    color: text('color').notNull().default('amber'),
+    note: text('note').notNull().default(''),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_user_highlights_user_created').on(table.userId, table.createdAt),
+    index('idx_user_highlights_user_chapter').on(table.userId, table.chapterId),
+  ]
+);
+
+export const chapterComments = sqliteTable(
+  'chapter_comments',
+  {
+    id: text('id').primaryKey(),
+    storyId: text('story_id')
+      .notNull()
+      .references(() => stories.id, { onDelete: 'cascade' }),
+    chapterId: text('chapter_id')
+      .notNull()
+      .references(() => chapters.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    parentId: text('parent_id'),
+    body: text('body').notNull(),
+    status: text('status').notNull().default('visible'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_chapter_comments_chapter_created').on(table.chapterId, table.createdAt),
+    index('idx_chapter_comments_story').on(table.storyId),
+  ]
+);
+
+export const readingActivityDays = sqliteTable(
+  'reading_activity_days',
+  {
+    userId: text('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    activityDate: text('activity_date').notNull(),
+    chaptersRead: integer('chapters_read').notNull().default(0),
+    wordsRead: integer('words_read').notNull().default(0),
+    minutesEstimated: integer('minutes_estimated').notNull().default(0),
+  },
+  (table) => [primaryKey({ columns: [table.userId, table.activityDate] })]
+);
+
 export const schema = {
   users,
   sessions,
@@ -419,4 +551,10 @@ export const schema = {
   siteSettings,
   promoCodes,
   promoRedemptions,
+  chapterTranslations,
+  userBookshelves,
+  userBookmarks,
+  userHighlights,
+  chapterComments,
+  readingActivityDays,
 };

@@ -91,6 +91,22 @@ import {
   validatePromoCode,
   upsertUserReadingPosition,
   verifyEmailLoginCode,
+  getCachedChapterTranslation,
+  saveCachedChapterTranslation,
+  listUserBookshelves,
+  setUserStoryShelf,
+  listUserBookmarks,
+  createUserBookmark,
+  deleteUserBookmark,
+  listUserHighlights,
+  createUserHighlight,
+  deleteUserHighlight,
+  listChapterComments,
+  getChapterCommentById,
+  createChapterComment,
+  deleteChapterComment,
+  getUserReadingStats,
+  setUserMonthlyGoal,
 } from './server/db.ts';
 import { createRequestLoggerMiddleware, recordAudit } from './server/logger.ts';
 import {
@@ -101,6 +117,7 @@ import {
   generateStoryContent,
   generateSvgPlate,
   runParagraphTool,
+  translateChapterText,
 } from './server/gemini.ts';
 import {
   OpenRouterError,
@@ -183,6 +200,23 @@ function getActorKey(req: express.Request): string {
   }
   // Anonymous visitor: hashed IP only
   return `anon:${ipHash}`;
+}
+
+function requireAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const user = getAuthUserFromReq(req);
+  if (!user) {
+    res.status(401).json({
+      error: 'Please sign in to continue.',
+      code: 'AUTH_REQUIRED',
+      retryable: false,
+    });
+    return;
+  }
+  next();
 }
 
 function requireAdmin(
@@ -2201,6 +2235,419 @@ async function startServer(): Promise<void> {
         summary: `Deleted promo code "${req.params.id}"`,
       });
       res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // ---------- Phase 2: Reader Experience & Retention Routes ----------
+
+  const translateChapterSchema = z.object({
+    targetLang: z.string().trim().min(2).max(40),
+  });
+
+  const shelfSchema = z.object({
+    shelf: z.enum(['want_to_read', 'reading', 'favorites']),
+  });
+
+  const createBookmarkSchema = z.object({
+    storyId: z.string().min(1),
+    chapterId: z.string().min(1),
+    paragraphIndex: z.number().int().min(0).max(5000).default(0),
+    snippet: z.string().max(400).default(''),
+    note: z.string().max(400).default(''),
+  });
+
+  const createHighlightSchema = z.object({
+    storyId: z.string().min(1),
+    chapterId: z.string().min(1),
+    startOffset: z.number().int().min(0).default(0),
+    endOffset: z.number().int().min(0).default(0),
+    text: z.string().trim().min(1).max(2000),
+    color: z.enum(['amber', 'teal', 'rose', 'sky']).default('amber'),
+    note: z.string().max(400).default(''),
+  });
+
+  const createCommentSchema = z.object({
+    body: z.string().trim().min(1).max(2000),
+    parentId: z.string().min(1).nullable().optional(),
+  });
+
+  const reportCommentSchema = z.object({
+    reason: z.enum(['spam', 'harassment', 'copyright', 'formatting', 'other']).default('harassment'),
+    details: z.string().max(600).default(''),
+  });
+
+  const readingGoalSchema = z.object({
+    monthlyGoal: z.number().int().min(1).max(300),
+  });
+
+  app.post('/api/chapters/:id/translate', async (req, res) => {
+    try {
+      if (!getSiteConfig().enableTranslation) {
+        res.status(403).json({
+          error: 'Chapter translation is currently disabled.',
+          code: 'TRANSLATION_DISABLED',
+          retryable: false,
+        });
+        return;
+      }
+      const { targetLang } = translateChapterSchema.parse(req.body);
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const contentHash = crypto
+        .createHash('sha256')
+        .update(`${chapter.title}\n---\n${chapter.content}`)
+        .digest('hex')
+        .slice(0, 24);
+
+      const cached = getCachedChapterTranslation(chapter.id, targetLang, contentHash);
+      if (cached) {
+        res.json({
+          translation: {
+            chapterId: chapter.id,
+            targetLang,
+            title: cached.translatedTitle,
+            content: cached.translatedContent,
+            cached: true,
+            provider: 'cache',
+          },
+        });
+        return;
+      }
+
+      const geminiState = buildGeminiConfigState();
+      const openRouterAuth = getEffectiveOpenRouterAuth();
+      let model = resolveSupportedModel('gemini-helium');
+      let openRouterApiKey: string | undefined;
+
+      if (!geminiState.connected && openRouterAuth.apiKey && openRouterAuth.selectedModels.length > 0) {
+        model = openRouterAuth.selectedModels[0].id;
+        openRouterApiKey = openRouterAuth.apiKey;
+      } else if (!geminiState.connected && !openRouterAuth.apiKey) {
+        res.status(503).json({
+          error: 'Server translation is unavailable right now. Please configure an AI provider or use a browser with on-device translation.',
+          code: 'TRANSLATION_UNAVAILABLE',
+          retryable: false,
+        });
+        return;
+      }
+
+      const result = await translateChapterText({
+        title: chapter.title,
+        content: chapter.content,
+        targetLang,
+        model,
+        openRouterApiKey,
+      });
+
+      saveCachedChapterTranslation({
+        chapterId: chapter.id,
+        targetLang,
+        contentHash,
+        translatedTitle: result.translatedTitle,
+        translatedContent: result.translatedContent,
+        provider: 'server_ai',
+      });
+
+      res.json({
+        translation: {
+          chapterId: chapter.id,
+          targetLang,
+          title: result.translatedTitle,
+          content: result.translatedContent,
+          cached: false,
+          provider: 'server_ai',
+        },
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Bookshelves
+  app.get('/api/account/bookshelf', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      res.json({ entries: listUserBookshelves(user.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.put('/api/account/bookshelf/:storyId', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const story = getStoryDetail(req.params.storyId);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const { shelf } = shelfSchema.parse(req.body);
+      setUserStoryShelf(user.id, story.id, shelf);
+      res.json({ storyId: story.id, shelf });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/account/bookshelf/:storyId', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      setUserStoryShelf(user.id, req.params.storyId, null);
+      res.json({ storyId: req.params.storyId, shelf: null });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Bookmarks
+  app.get('/api/account/bookmarks', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const chapterId = typeof req.query.chapterId === 'string' ? req.query.chapterId : undefined;
+      res.json({ bookmarks: listUserBookmarks(user.id, chapterId) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/account/bookmarks', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const parsed = createBookmarkSchema.parse(req.body);
+      const chapter = getChapterById(parsed.chapterId);
+      if (!chapter || chapter.storyId !== parsed.storyId) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const bookmark = createUserBookmark({
+        userId: user.id,
+        ...parsed,
+      });
+      res.status(201).json({ bookmark });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/account/bookmarks/:id', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const ok = deleteUserBookmark(user.id, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Bookmark not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Highlights
+  app.get('/api/account/highlights', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const chapterId = typeof req.query.chapterId === 'string' ? req.query.chapterId : undefined;
+      res.json({ highlights: listUserHighlights(user.id, chapterId) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/account/highlights', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const parsed = createHighlightSchema.parse(req.body);
+      const chapter = getChapterById(parsed.chapterId);
+      if (!chapter || chapter.storyId !== parsed.storyId) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const highlight = createUserHighlight({
+        userId: user.id,
+        ...parsed,
+      });
+      res.status(201).json({ highlight });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/account/highlights/:id', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const ok = deleteUserHighlight(user.id, req.params.id);
+      if (!ok) {
+        res.status(404).json({ error: 'Highlight not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Reading stats & monthly goal
+  app.get('/api/account/reading-stats', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      res.json({ stats: getUserReadingStats(user.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.put('/api/account/reading-goal', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const { monthlyGoal } = readingGoalSchema.parse(req.body);
+      const savedGoal = setUserMonthlyGoal(user.id, monthlyGoal);
+      res.json({ monthlyGoal: savedGoal, stats: getUserReadingStats(user.id) });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Chapter comments & discussions
+  app.get('/api/chapters/:id/comments', (req, res) => {
+    try {
+      if (!getSiteConfig().enableComments) {
+        res.json({ comments: [], enabled: false });
+        return;
+      }
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      res.json({ comments: listChapterComments(chapter.id), enabled: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/chapters/:id/comments', requireAuth, (req, res) => {
+    try {
+      if (!getSiteConfig().enableComments) {
+        res.status(403).json({
+          error: 'Chapter comments are currently disabled.',
+          code: 'COMMENTS_DISABLED',
+          retryable: false,
+        });
+        return;
+      }
+      const user = getAuthUserFromReq(req)!;
+      const chapter = getChapterById(req.params.id);
+      if (!chapter) {
+        res.status(404).json({ error: 'Chapter not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const parsed = createCommentSchema.parse(req.body);
+      let parentId: string | null = null;
+      if (parsed.parentId) {
+        const parent = getChapterCommentById(parsed.parentId);
+        if (!parent || parent.chapterId !== chapter.id) {
+          res.status(404).json({ error: 'Parent comment not found.', code: 'NOT_FOUND', retryable: false });
+          return;
+        }
+        // Keep threads strictly one level deep
+        parentId = parent.parentId ? parent.parentId : parent.id;
+      }
+      const comment = createChapterComment({
+        storyId: chapter.storyId,
+        chapterId: chapter.id,
+        userId: user.id,
+        parentId,
+        body: parsed.body,
+      });
+      recordAudit(req, {
+        actor: user,
+        category: 'moderation',
+        action: 'comment.created',
+        targetType: 'comment',
+        targetId: comment.id,
+        summary: `Commented on chapter "${chapter.title}"`,
+        metadata: { storyId: chapter.storyId, chapterId: chapter.id, parentId },
+      });
+      res.status(201).json({ comment });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/comments/:id', requireAuth, (req, res) => {
+    try {
+      const user = getAuthUserFromReq(req)!;
+      const comment = getChapterCommentById(req.params.id);
+      if (!comment) {
+        res.status(404).json({ error: 'Comment not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const canDelete =
+        user.role === 'admin' ||
+        comment.userId === user.id ||
+        Boolean(comment.storyOwnerId && comment.storyOwnerId === user.id);
+      if (!canDelete) {
+        res.status(403).json({ error: 'You cannot delete this comment.', code: 'FORBIDDEN', retryable: false });
+        return;
+      }
+      deleteChapterComment(comment.id);
+      recordAudit(req, {
+        actor: user,
+        category: 'moderation',
+        action: 'comment.deleted',
+        targetType: 'comment',
+        targetId: comment.id,
+        summary: `Deleted comment "${comment.id}"`,
+        metadata: { storyId: comment.storyId, chapterId: comment.chapterId },
+      });
+      res.json({ deleted: true });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/comments/:id/report', requireAuth, (req, res) => {
+    try {
+      if (!getSiteConfig().enableReports) {
+        res.status(403).json({
+          error: 'Reporting is currently disabled.',
+          code: 'REPORTS_DISABLED',
+          retryable: false,
+        });
+        return;
+      }
+      const user = getAuthUserFromReq(req)!;
+      const comment = getChapterCommentById(req.params.id);
+      if (!comment) {
+        res.status(404).json({ error: 'Comment not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const parsed = reportCommentSchema.parse(req.body ?? {});
+      const snippet = comment.body.slice(0, 140);
+      const report = createContentReport({
+        storyId: comment.storyId,
+        chapterId: comment.chapterId,
+        reporterUserId: user.id,
+        reporterLabel: user.displayName || user.username || user.email || 'Reader',
+        reason: parsed.reason,
+        details: `[Comment ${comment.id}] ${snippet}${parsed.details ? ` — ${parsed.details}` : ''}`,
+      });
+      recordAudit(req, {
+        actor: user,
+        category: 'moderation',
+        action: 'comment.reported',
+        targetType: 'comment',
+        targetId: comment.id,
+        summary: `Reported comment in moderation queue (${parsed.reason})`,
+        metadata: { reportId: report.id, reason: parsed.reason },
+      });
+      res.status(201).json({ report });
     } catch (err) {
       handleRouteError(res, err);
     }

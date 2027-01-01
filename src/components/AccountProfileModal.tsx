@@ -1,16 +1,43 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, BookOpen, Crown, Eye, Loader2, ThumbsDown, ThumbsUp, User, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Bookmark,
+  BookOpen,
+  Crown,
+  Eye,
+  Flame,
+  Highlighter,
+  Loader2,
+  ThumbsDown,
+  ThumbsUp,
+  Trash2,
+  User,
+  X,
+} from 'lucide-react';
 import { api } from '../api';
 import { formatPrice } from '../types';
-import type { AccountSummary, AuthUser, BillingPlans, CancellationQuote, SubscriptionPayment } from '../types';
+import type {
+  AccountSummary,
+  AuthUser,
+  BillingPlans,
+  BookshelfEntry,
+  BookshelfType,
+  CancellationQuote,
+  ReadingStats,
+  SubscriptionPayment,
+  UserBookmark,
+  UserHighlight,
+} from '../types';
 import type { AccountModalTab } from './AccountMenu';
 
 interface AccountProfileModalProps {
   initialTab?: AccountModalTab;
   user: AuthUser;
   onUserUpdated: (user: AuthUser) => void;
-  onOpenStory: (storyId: string) => void;
+  onOpenStory: (storyId: string, chapterId?: string) => void;
   onOpenSubscription?: () => void;
+  onShelfUpdated?: (storyId: string, shelf: BookshelfType | null) => void;
+  onStatsUpdated?: (stats: ReadingStats) => void;
   onClose: () => void;
 }
 
@@ -20,10 +47,14 @@ export function AccountProfileModal({
   onUserUpdated,
   onOpenStory,
   onOpenSubscription,
+  onShelfUpdated,
+  onStatsUpdated,
   onClose,
 }: AccountProfileModalProps) {
   const isStaff = user.role === 'admin' || user.role === 'writer';
-  const [tab, setTab] = useState<AccountModalTab>(isStaff ? initialTab : 'profile');
+  const [tab, setTab] = useState<AccountModalTab>(
+    !isStaff && initialTab === 'stories' ? 'profile' : initialTab
+  );
   const [summary, setSummary] = useState<AccountSummary | null>(null);
   const [plans, setPlans] = useState<BillingPlans | null>(null);
   const [payments, setPayments] = useState<SubscriptionPayment[]>([]);
@@ -32,6 +63,14 @@ export function AccountProfileModal({
   const [loadingQuote, setLoadingQuote] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  const [bookshelves, setBookshelves] = useState<BookshelfEntry[]>([]);
+  const [bookmarks, setBookmarks] = useState<UserBookmark[]>([]);
+  const [highlights, setHighlights] = useState<UserHighlight[]>([]);
+  const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
+  const [goalInput, setGoalInput] = useState('10');
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [shelfFilter, setShelfFilter] = useState<BookshelfType>('want_to_read');
 
   const [displayName, setDisplayName] = useState(user.displayName ?? '');
   const [bio, setBio] = useState(user.bio ?? '');
@@ -45,8 +84,12 @@ export function AccountProfileModal({
     Promise.all([
       api.getAccountSummary(),
       api.getSubscription().catch(() => null),
+      api.getBookshelf().catch(() => ({ entries: [] })),
+      api.getBookmarks().catch(() => ({ bookmarks: [] })),
+      api.getHighlights().catch(() => ({ highlights: [] })),
+      api.getReadingStats().catch(() => null),
     ])
-      .then(([res, sub]) => {
+      .then(([res, sub, shelfRes, bmRes, hlRes, statsRes]) => {
         if (!active) return;
         setSummary(res);
         setDisplayName(res.user.displayName ?? '');
@@ -55,6 +98,13 @@ export function AccountProfileModal({
           setPlans(sub.plans);
           setPayments(sub.payments);
           setCancelQuote(sub.cancellationQuote ?? null);
+        }
+        setBookshelves(shelfRes.entries);
+        setBookmarks(bmRes.bookmarks);
+        setHighlights(hlRes.highlights);
+        if (statsRes?.stats) {
+          setReadingStats(statsRes.stats);
+          setGoalInput(String(statsRes.stats.monthlyGoal));
         }
       })
       .catch((err) => {
@@ -67,6 +117,57 @@ export function AccountProfileModal({
       active = false;
     };
   }, [user.id, user.subscriptionStatus, user.subscriptionExpiresAt]);
+
+  const handleSaveGoal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = Number.parseInt(goalInput, 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > 300) {
+      setError('Enter a monthly goal between 1 and 300 chapters.');
+      return;
+    }
+    setSavingGoal(true);
+    setError(null);
+    setSavedNotice(null);
+    try {
+      const res = await api.updateReadingGoal(parsed);
+      setReadingStats(res.stats);
+      setGoalInput(String(res.monthlyGoal));
+      onStatsUpdated?.(res.stats);
+      setSavedNotice('Monthly reading goal updated.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update reading goal.');
+    } finally {
+      setSavingGoal(false);
+    }
+  };
+
+  const handleRemoveFromShelf = async (storyId: string) => {
+    try {
+      await api.removeStoryShelf(storyId);
+      setBookshelves((prev) => prev.filter((e) => e.storyId !== storyId));
+      onShelfUpdated?.(storyId, null);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteBookmark = async (id: string) => {
+    try {
+      await api.deleteBookmark(id);
+      setBookmarks((prev) => prev.filter((b) => b.id !== id));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeleteHighlight = async (id: string) => {
+    try {
+      await api.deleteHighlight(id);
+      setHighlights((prev) => prev.filter((h) => h.id !== id));
+    } catch {
+      // ignore
+    }
+  };
 
   const handleOpenCancelWarning = async () => {
     setError(null);
@@ -174,34 +275,58 @@ export function AccountProfileModal({
           </button>
         </div>
 
-        {isStaff && (
-          <div className="grid shrink-0 grid-cols-2 border-b border-slate-200 bg-slate-50/70 px-6 pt-2 dark:border-slate-800 dark:bg-[#0D1218]">
-            <button
-              type="button"
-              onClick={() => setTab('profile')}
-              className={`inline-flex items-center justify-center gap-1.5 border-b-2 pb-2.5 pt-1 text-xs font-medium transition-colors ${
-                tab === 'profile'
-                  ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
-                  : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              <User className="h-3.5 w-3.5" />
-              Profile & Statistics
-            </button>
+        <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/70 px-6 pt-2 dark:border-slate-800 dark:bg-[#0D1218]">
+          <button
+            type="button"
+            onClick={() => setTab('profile')}
+            className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 pb-2.5 pt-1 text-xs font-medium transition-colors cursor-pointer ${
+              tab === 'profile'
+                ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <User className="h-3.5 w-3.5" />
+            Profile
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('library')}
+            className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 pb-2.5 pt-1 text-xs font-medium transition-colors cursor-pointer ${
+              tab === 'library'
+                ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <Bookmark className="h-3.5 w-3.5" />
+            My Library ({bookshelves.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('stats')}
+            className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 pb-2.5 pt-1 text-xs font-medium transition-colors cursor-pointer ${
+              tab === 'stats'
+                ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
+                : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <Flame className="h-3.5 w-3.5" />
+            Stats & Goals
+          </button>
+          {isStaff && (
             <button
               type="button"
               onClick={() => setTab('stories')}
-              className={`inline-flex items-center justify-center gap-1.5 border-b-2 pb-2.5 pt-1 text-xs font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 pb-2.5 pt-1 text-xs font-medium transition-colors cursor-pointer ${
                 tab === 'stories'
                   ? 'border-teal-800 text-slate-900 dark:border-teal-400 dark:text-slate-50'
                   : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
               }`}
             >
               <BookOpen className="h-3.5 w-3.5" />
-              Published Stories ({summary?.stats.publishedCount ?? 0})
+              Stories ({summary?.stats.publishedCount ?? 0})
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
         <div className="studio-scroll flex-1 overflow-y-auto px-6 py-5">
           {loading ? (
@@ -513,6 +638,327 @@ export function AccountProfileModal({
                   </button>
                 </div>
               </form>
+            </div>
+          ) : tab === 'library' ? (
+            <div className="space-y-6" data-testid="account-library-panel">
+              {/* Bookshelves */}
+              <div>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Bookshelves
+                  </h3>
+                  <div className="flex items-center gap-1">
+                    {(
+                      [
+                        { id: 'want_to_read', label: 'Want to Read' },
+                        { id: 'reading', label: 'Reading' },
+                        { id: 'favorites', label: 'Favorites' },
+                      ] as Array<{ id: BookshelfType; label: string }>
+                    ).map((s) => {
+                      const cnt = bookshelves.filter((e) => e.shelf === s.id).length;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => setShelfFilter(s.id)}
+                          className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                            shelfFilter === s.id
+                              ? 'bg-teal-800 text-white'
+                              : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {s.label} ({cnt})
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                {bookshelves.filter((e) => e.shelf === shelfFilter).length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-slate-200 py-5 text-center text-xs text-slate-500 dark:border-slate-800">
+                    No stories on this shelf yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {bookshelves
+                      .filter((e) => e.shelf === shelfFilter)
+                      .map((entry) => (
+                        <div
+                          key={entry.storyId}
+                          className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 dark:border-slate-800 dark:bg-[#0E1319]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenStory(entry.storyId);
+                            }}
+                            className="min-w-0 text-left cursor-pointer"
+                          >
+                            <p className="truncate font-display text-sm font-semibold text-slate-900 hover:text-teal-700 dark:text-slate-100">
+                              {entry.storyTitle}
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {entry.authorName || 'Unknown'} · {entry.language}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveFromShelf(entry.storyId)}
+                            aria-label={`Remove ${entry.storyTitle} from shelf`}
+                            className="rounded p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Bookmarks */}
+              <div>
+                <h3 className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <Bookmark className="h-3.5 w-3.5 text-teal-700" />
+                  Bookmarks ({bookmarks.length})
+                </h3>
+                {bookmarks.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-slate-200 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
+                    No bookmarks saved yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {bookmarks.map((bm) => (
+                      <div
+                        key={bm.id}
+                        className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 dark:border-slate-800 dark:bg-[#0E1319]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClose();
+                            onOpenStory(bm.storyId, bm.chapterId);
+                          }}
+                          className="min-w-0 text-left cursor-pointer"
+                        >
+                          <p className="truncate text-xs font-semibold text-slate-900 hover:text-teal-700 dark:text-slate-100">
+                            {bm.storyTitle} · Ch {bm.chapterOrder}: {bm.chapterTitle}
+                          </p>
+                          {bm.snippet && (
+                            <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">
+                              {bm.snippet}
+                            </p>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteBookmark(bm.id)}
+                          aria-label="Delete bookmark"
+                          className="rounded p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Highlights */}
+              <div>
+                <h3 className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+                  <Highlighter className="h-3.5 w-3.5 text-amber-600" />
+                  Highlights ({highlights.length})
+                </h3>
+                {highlights.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-slate-200 py-4 text-center text-xs text-slate-500 dark:border-slate-800">
+                    No highlights saved yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {highlights.map((hl) => {
+                      const tint =
+                        hl.color === 'amber'
+                          ? 'border-l-amber-400'
+                          : hl.color === 'teal'
+                          ? 'border-l-teal-400'
+                          : hl.color === 'rose'
+                          ? 'border-l-rose-400'
+                          : 'border-l-sky-400';
+                      return (
+                        <div
+                          key={hl.id}
+                          className={`flex items-start justify-between gap-3 rounded-lg border border-slate-200 border-l-4 ${tint} bg-white px-3.5 py-2.5 dark:border-slate-800 dark:bg-[#0E1319]`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenStory(hl.storyId, hl.chapterId);
+                            }}
+                            className="min-w-0 text-left cursor-pointer"
+                          >
+                            <p className="text-xs text-slate-800 dark:text-slate-200">
+                              “{hl.text}”
+                            </p>
+                            <p className="mt-1 text-[11px] text-slate-500">
+                              {hl.storyTitle} · Ch {hl.chapterOrder}
+                              {hl.note ? ` — ${hl.note}` : ''}
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteHighlight(hl.id)}
+                            aria-label="Delete highlight"
+                            className="rounded p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : tab === 'stats' ? (
+            <div className="space-y-6" data-testid="account-stats-panel">
+              {error && (
+                <div className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {error}
+                </div>
+              )}
+              {savedNotice && (
+                <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                  {savedNotice}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-[#0D1218]">
+                  <p className="font-mono text-lg font-semibold tabular-nums text-amber-600 dark:text-amber-400">
+                    {readingStats?.currentStreak ?? 0}d
+                  </p>
+                  <p className="text-[11px] text-slate-500">Current streak</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-[#0D1218]">
+                  <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                    {readingStats?.longestStreak ?? 0}d
+                  </p>
+                  <p className="text-[11px] text-slate-500">Longest streak</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-[#0D1218]">
+                  <p className="font-mono text-lg font-semibold tabular-nums text-teal-800 dark:text-teal-300">
+                    {readingStats?.monthlyChaptersRead ?? 0} / {readingStats?.monthlyGoal ?? 10}
+                  </p>
+                  <p className="text-[11px] text-slate-500">This month</p>
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-[#0D1218]">
+                  <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+                    {(readingStats?.totalWordsRead ?? 0).toLocaleString()}
+                  </p>
+                  <p className="text-[11px] text-slate-500">Words read</p>
+                </div>
+              </div>
+
+              {/* Monthly goal progress bar & editor */}
+              <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0E1319]">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    Monthly reading goal
+                  </span>
+                  <span className="font-mono text-slate-500">
+                    {Math.min(
+                      100,
+                      Math.round(
+                        ((readingStats?.monthlyChaptersRead ?? 0) /
+                          Math.max(1, readingStats?.monthlyGoal ?? 10)) *
+                          100
+                      )
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                  <div
+                    className="h-full rounded-full bg-teal-700 transition-all"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.round(
+                          ((readingStats?.monthlyChaptersRead ?? 0) /
+                            Math.max(1, readingStats?.monthlyGoal ?? 10)) *
+                            100
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+
+                <form onSubmit={handleSaveGoal} className="mt-4 flex flex-wrap items-end gap-2">
+                  <div>
+                    <label
+                      htmlFor="monthly-goal-input"
+                      className="block text-[11px] font-medium text-slate-600 dark:text-slate-400"
+                    >
+                      Chapters per month
+                    </label>
+                    <input
+                      id="monthly-goal-input"
+                      type="number"
+                      min={1}
+                      max={300}
+                      value={goalInput}
+                      onChange={(e) => setGoalInput(e.target.value)}
+                      className="mt-1 w-28 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={savingGoal}
+                    className="rounded-md bg-teal-800 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-900 disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingGoal ? 'Saving…' : 'Save goal'}
+                  </button>
+                </form>
+              </div>
+
+              {/* Top genres & languages */}
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0E1319]">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Top Genres
+                  </h4>
+                  {!readingStats || readingStats.topGenres.length === 0 ? (
+                    <p className="mt-2 text-xs text-slate-400">Read chapters to see trends.</p>
+                  ) : (
+                    <ul className="mt-2 space-y-1.5 text-xs">
+                      {readingStats.topGenres.map((g) => (
+                        <li key={g.label} className="flex justify-between text-slate-700 dark:text-slate-300">
+                          <span>{g.label}</span>
+                          <span className="font-mono text-slate-500">{g.count}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div className="rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#0E1319]">
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                    Top Languages
+                  </h4>
+                  {!readingStats || readingStats.topLanguages.length === 0 ? (
+                    <p className="mt-2 text-xs text-slate-400">Read chapters to see trends.</p>
+                  ) : (
+                    <ul className="mt-2 space-y-1.5 text-xs">
+                      {readingStats.topLanguages.map((l) => (
+                        <li key={l.label} className="flex justify-between text-slate-700 dark:text-slate-300">
+                          <span>{l.label}</span>
+                          <span className="font-mono text-slate-500">{l.count}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
             </div>
           ) : (
             <div className="space-y-3">

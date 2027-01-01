@@ -46,6 +46,7 @@ import type {
   AuthorTab,
   AuthUser,
   BillingPlans,
+  BookshelfType,
   BrainstormPath,
   Chapter,
   ContinueDestination,
@@ -54,6 +55,7 @@ import type {
   OpenRouterConfigState,
   OpenRouterModelOption,
   ReactionType,
+  ReadingStats,
   SavedPrompt,
   SiteConfig,
   Story,
@@ -127,8 +129,52 @@ export default function App() {
   const [showReportModal, setShowReportModal] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authModal, setAuthModal] = useState<{ tab: AuthTab; reason?: string } | null>(null);
+  const [bookshelves, setBookshelves] = useState<Record<string, BookshelfType>>({});
+  const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
   const isAdmin = user?.role === 'admin';
   const isStaff = user?.role === 'admin' || user?.role === 'writer';
+
+  useEffect(() => {
+    if (!user) {
+      setBookshelves({});
+      setReadingStats(null);
+      return;
+    }
+    let cancelled = false;
+    Promise.all([
+      api.getBookshelf().catch(() => ({ entries: [] })),
+      api.getReadingStats().catch(() => null),
+    ]).then(([shelfRes, statsRes]) => {
+      if (cancelled) return;
+      const map: Record<string, BookshelfType> = {};
+      for (const entry of shelfRes.entries) {
+        map[entry.storyId] = entry.shelf;
+      }
+      setBookshelves(map);
+      setReadingStats(statsRes?.stats ?? null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id]);
+
+  const handleSetStoryShelf = useCallback(async (storyId: string, shelf: BookshelfType | null) => {
+    try {
+      if (shelf === null) {
+        await api.removeStoryShelf(storyId);
+        setBookshelves((prev) => {
+          const next = { ...prev };
+          delete next[storyId];
+          return next;
+        });
+      } else {
+        await api.setStoryShelf(storyId, shelf);
+        setBookshelves((prev) => ({ ...prev, [storyId]: shelf }));
+      }
+    } catch {
+      // ignore transient shelf errors
+    }
+  }, []);
 
   const navigate = useCallback((route: AppRoute, options?: { replace?: boolean }) => {
     const nextPath = buildPath(route);
@@ -1013,6 +1059,10 @@ export default function App() {
       void api
         .setChapterRead(activeStory.id, chapterId, true)
         .then((res) => {
+          void api
+            .getReadingStats()
+            .then((s) => setReadingStats(s.stats))
+            .catch(() => null);
           if (readStateVersionRef.current !== version) return;
           setReadState(res.readState);
           setRecentReads(res.recentReads);
@@ -2418,6 +2468,8 @@ export default function App() {
               isAuthenticated={Boolean(user)}
               recentReads={recentReads}
               readState={readState}
+              bookshelves={bookshelves}
+              readingStats={readingStats}
               onToggleStoryRead={user ? handleToggleStoryRead : undefined}
               onRequestSignIn={(reason) => setAuthModal({ tab: 'reader', reason })}
               onOpenStory={(id, chapterId) => void handleOpenStory(id, chapterId)}
@@ -2705,6 +2757,12 @@ export default function App() {
               ) : (
                 <ReaderView
                   chapter={activeChapter}
+                  storyId={activeStory.id}
+                  storyLanguage={activeStory.language}
+                  storyOwnerId={activeStory.ownerId ?? null}
+                  currentUser={user}
+                  currentShelf={bookshelves[activeStory.id] ?? null}
+                  onSetShelf={(shelf) => void handleSetStoryShelf(activeStory.id, shelf)}
                   accessTier={activeStory.accessTier}
                   freeChapterCount={
                     activeStory.freeChapterCount ??
@@ -2745,6 +2803,8 @@ export default function App() {
                   onReactToChapter={(r) => void handleReactToChapter(activeChapter.id, r)}
                   reactingChapter={reactingChapter}
                   enableReports={siteConfig.enableReports}
+                  enableTranslation={siteConfig.enableTranslation}
+                  enableComments={siteConfig.enableComments}
                   onReportIssue={() => setShowReportModal(true)}
                 />
               )}
@@ -2820,11 +2880,20 @@ export default function App() {
           initialTab={accountModalTab}
           user={user}
           onUserUpdated={(updatedUser) => setUser(updatedUser)}
-          onOpenStory={(id) => void handleOpenStory(id)}
+          onOpenStory={(id, chapterId) => void handleOpenStory(id, chapterId)}
           onOpenSubscription={() => {
             setAccountModalTab(null);
             setSubscriptionModal({ initialPlan: 'yearly' });
           }}
+          onShelfUpdated={(storyId, shelf) => {
+            setBookshelves((prev) => {
+              const next = { ...prev };
+              if (shelf === null) delete next[storyId];
+              else next[storyId] = shelf;
+              return next;
+            });
+          }}
+          onStatsUpdated={(stats) => setReadingStats(stats)}
           onClose={() => setAccountModalTab(null)}
         />
       )}

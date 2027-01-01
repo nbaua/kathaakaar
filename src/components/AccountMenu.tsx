@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Bookmark,
   BookOpen,
   ChevronDown,
   Eye,
+  Flame,
   LogOut,
   PenTool,
   Shield,
@@ -13,7 +15,7 @@ import {
 import { api } from '../api';
 import type { AccountSummary, AuthUser } from '../types';
 
-export type AccountModalTab = 'profile' | 'stories';
+export type AccountModalTab = 'profile' | 'library' | 'stats' | 'stories';
 
 interface AccountMenuProps {
   user: AuthUser;
@@ -151,6 +153,32 @@ export function AccountMenu({ user, onOpenModal, onOpenAuthor, onOpenAdmin, onLo
             >
               <User className="h-3.5 w-3.5 text-slate-400" />
               Account Profile
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenModal('library');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Bookmark className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400" />
+              My Library
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onOpenModal('stats');
+              }}
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Flame className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              Reading Stats & Goals
             </button>
 
             {isStaff && (

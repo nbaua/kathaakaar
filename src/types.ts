@@ -678,3 +678,89 @@ export interface PromoValidationResult {
   bonusDays: number;
   summary: string;
 }
+
+// ---------- Phase 2: Reader Experience & Retention ----------
+
+export type BookshelfType = 'want_to_read' | 'reading' | 'favorites';
+
+export interface BookshelfEntry {
+  storyId: string;
+  shelf: BookshelfType;
+  storyTitle: string;
+  authorName: string;
+  coverImage: string;
+  genre: string;
+  language: string;
+  accessTier: AccessTier;
+  createdAt: string;
+}
+
+export interface UserBookmark {
+  id: string;
+  storyId: string;
+  storyTitle: string;
+  chapterId: string;
+  chapterTitle: string;
+  chapterOrder: number;
+  paragraphIndex: number;
+  snippet: string;
+  note: string;
+  createdAt: string;
+}
+
+export type HighlightColor = 'amber' | 'teal' | 'rose' | 'sky';
+
+export interface UserHighlight {
+  id: string;
+  storyId: string;
+  storyTitle: string;
+  chapterId: string;
+  chapterTitle: string;
+  chapterOrder: number;
+  startOffset: number;
+  endOffset: number;
+  text: string;
+  color: HighlightColor;
+  note: string;
+  createdAt: string;
+}
+
+export type CommentStatus = 'visible' | 'hidden' | 'deleted';
+
+export interface ChapterComment {
+  id: string;
+  storyId: string;
+  chapterId: string;
+  userId: string;
+  authorName: string;
+  authorRole: UserRole;
+  isStoryAuthor: boolean;
+  parentId: string | null;
+  body: string;
+  status: CommentStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReadingStats {
+  currentStreak: number;
+  longestStreak: number;
+  monthlyChaptersRead: number;
+  totalChaptersRead: number;
+  totalWordsRead: number;
+  totalMinutesEstimated: number;
+  monthlyGoal: number;
+  topGenres: Array<{ label: string; count: number }>;
+  topLanguages: Array<{ label: string; count: number }>;
+  recentDays: Array<{ date: string; chaptersRead: number; wordsRead: number }>;
+}
+
+export interface TranslationResult {
+  chapterId: string;
+  targetLang: string;
+  title: string;
+  content: string;
+  cached: boolean;
+  provider: 'browser' | 'server_ai' | 'cache';
+}
+

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { and, count, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { createNodeSqliteDrizzle } from './drizzle.ts';
 import * as schema from './schema.ts';
 import { countWords, DEFAULT_COVER_CROP, DEFAULT_SITE_CONFIG, getFreeChapterCount, getMinFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
@@ -16,14 +16,19 @@ import type {
   AuditLogRecord,
   AuthUser,
   BillingPlans,
+  BookshelfEntry,
+  BookshelfType,
   CancellationQuote,
   Chapter,
+  ChapterComment,
   ChapterKind,
   ChapterRevision,
+  CommentStatus,
   ContentReportRecord,
   CoverCrop,
   EngagementStats,
   GenerationAction,
+  HighlightColor,
   OpenRouterModelOption,
   OutlineItem,
   PaginatedResult,
@@ -32,6 +37,7 @@ import type {
   PromoValidationResult,
   ReactionType,
   ReadingProgress,
+  ReadingStats,
   ReportReason,
   ReportStatus,
   SavedPrompt,
@@ -44,6 +50,8 @@ import type {
   SubscriptionPlan,
   SubscriptionStatus,
   TargetAudience,
+  UserBookmark,
+  UserHighlight,
   UserRole,
   WritingStyle,
 } from '../src/types.ts';
@@ -409,6 +417,107 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_sub_payments_user_created
     ON subscription_payments(user_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS chapter_translations (
+    id TEXT PRIMARY KEY,
+    chapter_id TEXT NOT NULL,
+    target_lang TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    translated_title TEXT NOT NULL,
+    translated_content TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'gemini',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+  );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_chapter_translations_unique
+    ON chapter_translations(chapter_id, target_lang, content_hash);
+
+  CREATE TABLE IF NOT EXISTS user_bookshelves (
+    user_id TEXT NOT NULL,
+    story_id TEXT NOT NULL,
+    shelf TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, story_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_bookshelves_user
+    ON user_bookshelves(user_id, shelf);
+
+  CREATE TABLE IF NOT EXISTS user_bookmarks (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    story_id TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    paragraph_index INTEGER NOT NULL DEFAULT 0,
+    snippet TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_bookmarks_user_created
+    ON user_bookmarks(user_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_user_bookmarks_user_chapter
+    ON user_bookmarks(user_id, chapter_id);
+
+  CREATE TABLE IF NOT EXISTS user_highlights (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    story_id TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    start_offset INTEGER NOT NULL DEFAULT 0,
+    end_offset INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL,
+    color TEXT NOT NULL DEFAULT 'amber',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_highlights_user_created
+    ON user_highlights(user_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_user_highlights_user_chapter
+    ON user_highlights(user_id, chapter_id);
+
+  CREATE TABLE IF NOT EXISTS chapter_comments (
+    id TEXT PRIMARY KEY,
+    story_id TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    parent_id TEXT,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'visible',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_chapter_comments_chapter_created
+    ON chapter_comments(chapter_id, created_at ASC);
+
+  CREATE INDEX IF NOT EXISTS idx_chapter_comments_story
+    ON chapter_comments(story_id);
+
+  CREATE TABLE IF NOT EXISTS reading_activity_days (
+    user_id TEXT NOT NULL,
+    activity_date TEXT NOT NULL,
+    chapters_read INTEGER NOT NULL DEFAULT 0,
+    words_read INTEGER NOT NULL DEFAULT 0,
+    minutes_estimated INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, activity_date),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
 `);
 
 // Safe migrations: add newer story metadata columns if absent
@@ -3139,10 +3248,21 @@ export function setUserChapterRead(
       | undefined;
 
     if (isRead) {
-      db.prepare(`
+      const insertRes = db.prepare(`
         INSERT OR IGNORE INTO user_chapter_reads (user_id, story_id, chapter_id, read_at)
         VALUES (?, ?, ?, ?)
       `).run(userId, storyId, chapterId, ts);
+
+      if (Number(insertRes.changes) > 0) {
+        const chapterRow = orm
+          .select({ content: schema.chapters.content })
+          .from(schema.chapters)
+          .where(eq(schema.chapters.id, chapterId))
+          .limit(1)
+          .get();
+        const words = chapterRow ? countWords(chapterRow.content) : 0;
+        recordReadingActivity(userId, words, 1);
+      }
 
       const totals = db
         .prepare(`
@@ -5198,3 +5318,692 @@ export function validatePromoCode(
   const checked = validatePromoCodeInternal(rawCode, plan, userId);
   return { valid: checked.valid, error: checked.error, result: checked.result };
 }
+
+// ---------- Phase 2: Reader Experience & Retention (Drizzle ORM) ----------
+
+export function getCachedChapterTranslation(
+  chapterId: string,
+  targetLang: string,
+  contentHash: string
+): { translatedTitle: string; translatedContent: string; provider: string } | null {
+  const row = orm
+    .select({
+      translatedTitle: schema.chapterTranslations.translatedTitle,
+      translatedContent: schema.chapterTranslations.translatedContent,
+      provider: schema.chapterTranslations.provider,
+    })
+    .from(schema.chapterTranslations)
+    .where(
+      and(
+        eq(schema.chapterTranslations.chapterId, chapterId),
+        eq(schema.chapterTranslations.targetLang, targetLang),
+        eq(schema.chapterTranslations.contentHash, contentHash)
+      )
+    )
+    .limit(1)
+    .get();
+  return row ?? null;
+}
+
+export function saveCachedChapterTranslation(input: {
+  chapterId: string;
+  targetLang: string;
+  contentHash: string;
+  translatedTitle: string;
+  translatedContent: string;
+  provider?: string;
+}): void {
+  const id = `tr_${crypto.randomBytes(10).toString('hex')}`;
+  const createdAt = nowIso();
+  orm
+    .insert(schema.chapterTranslations)
+    .values({
+      id,
+      chapterId: input.chapterId,
+      targetLang: input.targetLang,
+      contentHash: input.contentHash,
+      translatedTitle: input.translatedTitle,
+      translatedContent: input.translatedContent,
+      provider: input.provider ?? 'server_ai',
+      createdAt,
+    })
+    .onConflictDoNothing()
+    .run();
+}
+
+export function listUserBookshelves(userId: string): BookshelfEntry[] {
+  const rows = orm
+    .select({
+      storyId: schema.userBookshelves.storyId,
+      shelf: schema.userBookshelves.shelf,
+      createdAt: schema.userBookshelves.createdAt,
+      storyTitle: schema.stories.title,
+      authorName: schema.stories.authorName,
+      coverImage: schema.stories.coverImage,
+      genre: schema.stories.genre,
+      language: schema.stories.language,
+      accessTier: schema.stories.accessTier,
+    })
+    .from(schema.userBookshelves)
+    .innerJoin(schema.stories, eq(schema.userBookshelves.storyId, schema.stories.id))
+    .where(eq(schema.userBookshelves.userId, userId))
+    .orderBy(desc(schema.userBookshelves.createdAt))
+    .all();
+
+  return rows.map((r) => ({
+    storyId: r.storyId,
+    shelf: r.shelf as BookshelfType,
+    storyTitle: r.storyTitle,
+    authorName: r.authorName,
+    coverImage: r.coverImage,
+    genre: r.genre,
+    language: r.language,
+    accessTier: (r.accessTier as AccessTier) || 'free',
+    createdAt: r.createdAt,
+  }));
+}
+
+export function getUserStoryShelf(userId: string, storyId: string): BookshelfType | null {
+  const row = orm
+    .select({ shelf: schema.userBookshelves.shelf })
+    .from(schema.userBookshelves)
+    .where(
+      and(
+        eq(schema.userBookshelves.userId, userId),
+        eq(schema.userBookshelves.storyId, storyId)
+      )
+    )
+    .limit(1)
+    .get();
+  return row ? (row.shelf as BookshelfType) : null;
+}
+
+export function setUserStoryShelf(
+  userId: string,
+  storyId: string,
+  shelf: BookshelfType | null
+): BookshelfType | null {
+  if (!shelf) {
+    orm
+      .delete(schema.userBookshelves)
+      .where(
+        and(
+          eq(schema.userBookshelves.userId, userId),
+          eq(schema.userBookshelves.storyId, storyId)
+        )
+      )
+      .run();
+    return null;
+  }
+
+  const ts = nowIso();
+  orm
+    .insert(schema.userBookshelves)
+    .values({ userId, storyId, shelf, createdAt: ts })
+    .onConflictDoUpdate({
+      target: [schema.userBookshelves.userId, schema.userBookshelves.storyId],
+      set: { shelf, createdAt: ts },
+    })
+    .run();
+  return shelf;
+}
+
+export function listUserBookmarks(userId: string, chapterId?: string): UserBookmark[] {
+  const whereClause = chapterId
+    ? and(
+        eq(schema.userBookmarks.userId, userId),
+        eq(schema.userBookmarks.chapterId, chapterId)
+      )
+    : eq(schema.userBookmarks.userId, userId);
+
+  const rows = orm
+    .select({
+      id: schema.userBookmarks.id,
+      storyId: schema.userBookmarks.storyId,
+      storyTitle: schema.stories.title,
+      chapterId: schema.userBookmarks.chapterId,
+      chapterTitle: schema.chapters.title,
+      chapterOrder: schema.chapters.chapterOrder,
+      paragraphIndex: schema.userBookmarks.paragraphIndex,
+      snippet: schema.userBookmarks.snippet,
+      note: schema.userBookmarks.note,
+      createdAt: schema.userBookmarks.createdAt,
+    })
+    .from(schema.userBookmarks)
+    .innerJoin(schema.stories, eq(schema.userBookmarks.storyId, schema.stories.id))
+    .innerJoin(schema.chapters, eq(schema.userBookmarks.chapterId, schema.chapters.id))
+    .where(whereClause)
+    .orderBy(desc(schema.userBookmarks.createdAt))
+    .all();
+
+  return rows.map((r) => ({ ...r }));
+}
+
+export function createUserBookmark(input: {
+  userId: string;
+  storyId: string;
+  chapterId: string;
+  paragraphIndex: number;
+  snippet: string;
+  note: string;
+}): UserBookmark {
+  const id = `bm_${crypto.randomBytes(10).toString('hex')}`;
+  const createdAt = nowIso();
+  orm
+    .insert(schema.userBookmarks)
+    .values({
+      id,
+      userId: input.userId,
+      storyId: input.storyId,
+      chapterId: input.chapterId,
+      paragraphIndex: input.paragraphIndex,
+      snippet: input.snippet,
+      note: input.note,
+      createdAt,
+    })
+    .run();
+
+  const row = orm
+    .select({
+      storyTitle: schema.stories.title,
+      chapterTitle: schema.chapters.title,
+      chapterOrder: schema.chapters.chapterOrder,
+    })
+    .from(schema.chapters)
+    .innerJoin(schema.stories, eq(schema.chapters.storyId, schema.stories.id))
+    .where(eq(schema.chapters.id, input.chapterId))
+    .limit(1)
+    .get();
+
+  return {
+    id,
+    storyId: input.storyId,
+    storyTitle: row?.storyTitle ?? '',
+    chapterId: input.chapterId,
+    chapterTitle: row?.chapterTitle ?? '',
+    chapterOrder: row?.chapterOrder ?? 1,
+    paragraphIndex: input.paragraphIndex,
+    snippet: input.snippet,
+    note: input.note,
+    createdAt,
+  };
+}
+
+export function deleteUserBookmark(userId: string, bookmarkId: string): boolean {
+  const existing = orm
+    .select({ id: schema.userBookmarks.id })
+    .from(schema.userBookmarks)
+    .where(
+      and(
+        eq(schema.userBookmarks.id, bookmarkId),
+        eq(schema.userBookmarks.userId, userId)
+      )
+    )
+    .limit(1)
+    .get();
+  if (!existing) return false;
+  orm
+    .delete(schema.userBookmarks)
+    .where(
+      and(
+        eq(schema.userBookmarks.id, bookmarkId),
+        eq(schema.userBookmarks.userId, userId)
+      )
+    )
+    .run();
+  return true;
+}
+
+export function listUserHighlights(userId: string, chapterId?: string): UserHighlight[] {
+  const whereClause = chapterId
+    ? and(
+        eq(schema.userHighlights.userId, userId),
+        eq(schema.userHighlights.chapterId, chapterId)
+      )
+    : eq(schema.userHighlights.userId, userId);
+
+  const rows = orm
+    .select({
+      id: schema.userHighlights.id,
+      storyId: schema.userHighlights.storyId,
+      storyTitle: schema.stories.title,
+      chapterId: schema.userHighlights.chapterId,
+      chapterTitle: schema.chapters.title,
+      chapterOrder: schema.chapters.chapterOrder,
+      startOffset: schema.userHighlights.startOffset,
+      endOffset: schema.userHighlights.endOffset,
+      text: schema.userHighlights.text,
+      color: schema.userHighlights.color,
+      note: schema.userHighlights.note,
+      createdAt: schema.userHighlights.createdAt,
+    })
+    .from(schema.userHighlights)
+    .innerJoin(schema.stories, eq(schema.userHighlights.storyId, schema.stories.id))
+    .innerJoin(schema.chapters, eq(schema.userHighlights.chapterId, schema.chapters.id))
+    .where(whereClause)
+    .orderBy(desc(schema.userHighlights.createdAt))
+    .all();
+
+  return rows.map((r) => ({
+    ...r,
+    color: (r.color as HighlightColor) || 'amber',
+  }));
+}
+
+export function createUserHighlight(input: {
+  userId: string;
+  storyId: string;
+  chapterId: string;
+  startOffset: number;
+  endOffset: number;
+  text: string;
+  color: HighlightColor;
+  note: string;
+}): UserHighlight {
+  const id = `hl_${crypto.randomBytes(10).toString('hex')}`;
+  const createdAt = nowIso();
+  orm
+    .insert(schema.userHighlights)
+    .values({
+      id,
+      userId: input.userId,
+      storyId: input.storyId,
+      chapterId: input.chapterId,
+      startOffset: input.startOffset,
+      endOffset: input.endOffset,
+      text: input.text,
+      color: input.color,
+      note: input.note,
+      createdAt,
+    })
+    .run();
+
+  const row = orm
+    .select({
+      storyTitle: schema.stories.title,
+      chapterTitle: schema.chapters.title,
+      chapterOrder: schema.chapters.chapterOrder,
+    })
+    .from(schema.chapters)
+    .innerJoin(schema.stories, eq(schema.chapters.storyId, schema.stories.id))
+    .where(eq(schema.chapters.id, input.chapterId))
+    .limit(1)
+    .get();
+
+  return {
+    id,
+    storyId: input.storyId,
+    storyTitle: row?.storyTitle ?? '',
+    chapterId: input.chapterId,
+    chapterTitle: row?.chapterTitle ?? '',
+    chapterOrder: row?.chapterOrder ?? 1,
+    startOffset: input.startOffset,
+    endOffset: input.endOffset,
+    text: input.text,
+    color: input.color,
+    note: input.note,
+    createdAt,
+  };
+}
+
+export function deleteUserHighlight(userId: string, highlightId: string): boolean {
+  const existing = orm
+    .select({ id: schema.userHighlights.id })
+    .from(schema.userHighlights)
+    .where(
+      and(
+        eq(schema.userHighlights.id, highlightId),
+        eq(schema.userHighlights.userId, userId)
+      )
+    )
+    .limit(1)
+    .get();
+  if (!existing) return false;
+  orm
+    .delete(schema.userHighlights)
+    .where(
+      and(
+        eq(schema.userHighlights.id, highlightId),
+        eq(schema.userHighlights.userId, userId)
+      )
+    )
+    .run();
+  return true;
+}
+
+export function listChapterComments(chapterId: string): ChapterComment[] {
+  const rows = orm
+    .select({
+      id: schema.chapterComments.id,
+      storyId: schema.chapterComments.storyId,
+      chapterId: schema.chapterComments.chapterId,
+      userId: schema.chapterComments.userId,
+      parentId: schema.chapterComments.parentId,
+      body: schema.chapterComments.body,
+      status: schema.chapterComments.status,
+      createdAt: schema.chapterComments.createdAt,
+      updatedAt: schema.chapterComments.updatedAt,
+      displayName: schema.users.displayName,
+      email: schema.users.email,
+      role: schema.users.role,
+      storyOwnerId: schema.stories.ownerId,
+    })
+    .from(schema.chapterComments)
+    .innerJoin(schema.users, eq(schema.chapterComments.userId, schema.users.id))
+    .innerJoin(schema.stories, eq(schema.chapterComments.storyId, schema.stories.id))
+    .where(
+      and(
+        eq(schema.chapterComments.chapterId, chapterId),
+        eq(schema.chapterComments.status, 'visible')
+      )
+    )
+    .orderBy(asc(schema.chapterComments.createdAt))
+    .all();
+
+  return rows.map((r) => {
+    const fallbackName = r.email ? r.email.split('@')[0] : 'Reader';
+    return {
+      id: r.id,
+      storyId: r.storyId,
+      chapterId: r.chapterId,
+      userId: r.userId,
+      authorName: r.displayName?.trim() || fallbackName,
+      authorRole: (r.role as UserRole) || 'reader',
+      isStoryAuthor: Boolean(r.storyOwnerId && r.storyOwnerId === r.userId),
+      parentId: r.parentId,
+      body: r.body,
+      status: r.status as CommentStatus,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    };
+  });
+}
+
+export function getChapterCommentById(commentId: string): {
+  id: string;
+  storyId: string;
+  chapterId: string;
+  userId: string;
+  parentId: string | null;
+  body: string;
+  status: CommentStatus;
+  storyOwnerId: string | null;
+} | null {
+  const row = orm
+    .select({
+      id: schema.chapterComments.id,
+      storyId: schema.chapterComments.storyId,
+      chapterId: schema.chapterComments.chapterId,
+      userId: schema.chapterComments.userId,
+      parentId: schema.chapterComments.parentId,
+      body: schema.chapterComments.body,
+      status: schema.chapterComments.status,
+      storyOwnerId: schema.stories.ownerId,
+    })
+    .from(schema.chapterComments)
+    .innerJoin(schema.stories, eq(schema.chapterComments.storyId, schema.stories.id))
+    .where(eq(schema.chapterComments.id, commentId))
+    .limit(1)
+    .get();
+  if (!row) return null;
+  return { ...row, status: row.status as CommentStatus };
+}
+
+export function createChapterComment(input: {
+  storyId: string;
+  chapterId: string;
+  userId: string;
+  parentId?: string | null;
+  body: string;
+}): ChapterComment {
+  const id = `cm_${crypto.randomBytes(10).toString('hex')}`;
+  const ts = nowIso();
+  orm
+    .insert(schema.chapterComments)
+    .values({
+      id,
+      storyId: input.storyId,
+      chapterId: input.chapterId,
+      userId: input.userId,
+      parentId: input.parentId ?? null,
+      body: input.body,
+      status: 'visible',
+      createdAt: ts,
+      updatedAt: ts,
+    })
+    .run();
+
+  const userRow = orm
+    .select({
+      displayName: schema.users.displayName,
+      email: schema.users.email,
+      role: schema.users.role,
+    })
+    .from(schema.users)
+    .where(eq(schema.users.id, input.userId))
+    .limit(1)
+    .get();
+  const storyRow = orm
+    .select({ ownerId: schema.stories.ownerId })
+    .from(schema.stories)
+    .where(eq(schema.stories.id, input.storyId))
+    .limit(1)
+    .get();
+
+  const fallbackName = userRow?.email ? userRow.email.split('@')[0] : 'Reader';
+  return {
+    id,
+    storyId: input.storyId,
+    chapterId: input.chapterId,
+    userId: input.userId,
+    authorName: userRow?.displayName?.trim() || fallbackName,
+    authorRole: (userRow?.role as UserRole) || 'reader',
+    isStoryAuthor: Boolean(storyRow?.ownerId && storyRow.ownerId === input.userId),
+    parentId: input.parentId ?? null,
+    body: input.body,
+    status: 'visible',
+    createdAt: ts,
+    updatedAt: ts,
+  };
+}
+
+export function deleteChapterComment(commentId: string): boolean {
+  const existing = orm
+    .select({ id: schema.chapterComments.id })
+    .from(schema.chapterComments)
+    .where(eq(schema.chapterComments.id, commentId))
+    .limit(1)
+    .get();
+  if (!existing) return false;
+
+  const hasReplies = orm
+    .select({ id: schema.chapterComments.id })
+    .from(schema.chapterComments)
+    .where(eq(schema.chapterComments.parentId, commentId))
+    .limit(1)
+    .get();
+
+  if (hasReplies) {
+    orm
+      .update(schema.chapterComments)
+      .set({ status: 'deleted', updatedAt: nowIso() })
+      .where(eq(schema.chapterComments.id, commentId))
+      .run();
+  } else {
+    orm
+      .delete(schema.chapterComments)
+      .where(eq(schema.chapterComments.id, commentId))
+      .run();
+  }
+  return true;
+}
+
+function utcDateKey(date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+export function recordReadingActivity(
+  userId: string,
+  wordsDelta: number,
+  chaptersDelta = 1,
+  dateKey?: string
+): void {
+  const activityDate = dateKey ?? utcDateKey();
+  const safeWords = Math.max(0, Math.round(wordsDelta));
+  const safeChapters = Math.max(0, Math.round(chaptersDelta));
+  const safeMinutes = Math.max(0, Math.round(safeWords / 220));
+
+  orm
+    .insert(schema.readingActivityDays)
+    .values({
+      userId,
+      activityDate,
+      chaptersRead: safeChapters,
+      wordsRead: safeWords,
+      minutesEstimated: safeMinutes,
+    })
+    .onConflictDoUpdate({
+      target: [schema.readingActivityDays.userId, schema.readingActivityDays.activityDate],
+      set: {
+        chaptersRead: sql`${schema.readingActivityDays.chaptersRead} + ${safeChapters}`,
+        wordsRead: sql`${schema.readingActivityDays.wordsRead} + ${safeWords}`,
+        minutesEstimated: sql`${schema.readingActivityDays.minutesEstimated} + ${safeMinutes}`,
+      },
+    })
+    .run();
+}
+
+export function setUserMonthlyGoal(userId: string, goal: number): number {
+  const safeGoal = Math.max(1, Math.min(300, Math.round(goal)));
+  const key = `reading_goal:${userId}`;
+  const updatedAt = nowIso();
+  orm
+    .insert(schema.appSettings)
+    .values({ key, value: String(safeGoal), updatedAt })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value: String(safeGoal), updatedAt },
+    })
+    .run();
+  return safeGoal;
+}
+
+function getUserMonthlyGoal(userId: string): number {
+  const row = orm
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, `reading_goal:${userId}`))
+    .limit(1)
+    .get();
+  const parsed = row ? Number.parseInt(row.value, 10) : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
+}
+
+export function getUserReadingStats(userId: string): ReadingStats {
+  const days = orm
+    .select({
+      activityDate: schema.readingActivityDays.activityDate,
+      chaptersRead: schema.readingActivityDays.chaptersRead,
+      wordsRead: schema.readingActivityDays.wordsRead,
+      minutesEstimated: schema.readingActivityDays.minutesEstimated,
+    })
+    .from(schema.readingActivityDays)
+    .where(eq(schema.readingActivityDays.userId, userId))
+    .orderBy(asc(schema.readingActivityDays.activityDate))
+    .all();
+
+  const activeDates = days.filter((d) => d.chaptersRead > 0).map((d) => d.activityDate);
+  const activeSet = new Set(activeDates);
+
+  let longestStreak = 0;
+  let running = 0;
+  let prevDayMs: number | null = null;
+  for (const dateStr of activeDates) {
+    const ms = Date.parse(`${dateStr}T00:00:00Z`);
+    if (prevDayMs !== null && ms - prevDayMs === 86_400_000) {
+      running += 1;
+    } else {
+      running = 1;
+    }
+    if (running > longestStreak) longestStreak = running;
+    prevDayMs = ms;
+  }
+
+  let currentStreak = 0;
+  const today = new Date();
+  const todayKey = utcDateKey(today);
+  const yesterday = new Date(today.getTime() - 86_400_000);
+  const yesterdayKey = utcDateKey(yesterday);
+
+  let cursorMs: number | null = null;
+  if (activeSet.has(todayKey)) {
+    cursorMs = Date.parse(`${todayKey}T00:00:00Z`);
+  } else if (activeSet.has(yesterdayKey)) {
+    cursorMs = Date.parse(`${yesterdayKey}T00:00:00Z`);
+  }
+  while (cursorMs !== null) {
+    const key = new Date(cursorMs).toISOString().slice(0, 10);
+    if (!activeSet.has(key)) break;
+    currentStreak += 1;
+    cursorMs -= 86_400_000;
+  }
+
+  const currentMonthPrefix = todayKey.slice(0, 7);
+  const monthlyChaptersRead = days
+    .filter((d) => d.activityDate.startsWith(currentMonthPrefix))
+    .reduce((sum, d) => sum + d.chaptersRead, 0);
+
+  const totalChaptersRead = days.reduce((sum, d) => sum + d.chaptersRead, 0);
+  const totalWordsRead = days.reduce((sum, d) => sum + d.wordsRead, 0);
+  const totalMinutesEstimated = days.reduce((sum, d) => sum + d.minutesEstimated, 0);
+
+  // Derive top genres/languages from stories the user has read chapters of
+  const readRows = orm
+    .select({
+      genre: schema.stories.genre,
+      language: schema.stories.language,
+    })
+    .from(schema.userChapterReads)
+    .innerJoin(schema.stories, eq(schema.userChapterReads.storyId, schema.stories.id))
+    .where(eq(schema.userChapterReads.userId, userId))
+    .all();
+
+  const genreCounts = new Map<string, number>();
+  const langCounts = new Map<string, number>();
+  for (const r of readRows) {
+    const g = r.genre?.trim();
+    if (g) genreCounts.set(g, (genreCounts.get(g) ?? 0) + 1);
+    const l = r.language?.trim();
+    if (l) langCounts.set(l, (langCounts.get(l) ?? 0) + 1);
+  }
+
+  const topGenres = Array.from(genreCounts.entries())
+    .map(([label, cnt]) => ({ label, count: cnt }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 4);
+
+  const topLanguages = Array.from(langCounts.entries())
+    .map(([label, cnt]) => ({ label, count: cnt }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 4);
+
+  const recentDays = days.slice(-14).map((d) => ({
+    date: d.activityDate,
+    chaptersRead: d.chaptersRead,
+    wordsRead: d.wordsRead,
+  }));
+
+  return {
+    currentStreak,
+    longestStreak,
+    monthlyChaptersRead,
+    totalChaptersRead,
+    totalWordsRead,
+    totalMinutesEstimated,
+    monthlyGoal: getUserMonthlyGoal(userId),
+    topGenres,
+    topLanguages,
+    recentDays,
+  };
+}
+
