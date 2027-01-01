@@ -2,6 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { and, count, desc, eq, inArray, or, sql } from 'drizzle-orm';
+import { createNodeSqliteDrizzle } from './drizzle.ts';
+import * as schema from './schema.ts';
 import { countWords, DEFAULT_COVER_CROP, DEFAULT_SITE_CONFIG, getFreeChapterCount, getMinFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
 import type {
   AccessTier,
@@ -61,6 +64,9 @@ const db = new DatabaseSync(DB_PATH);
 
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
+
+export const orm = createNodeSqliteDrizzle(db, { schema: schema.schema });
+export { schema };
 
 let txDepth = 0;
 
@@ -4541,38 +4547,64 @@ export function createContentReport(input: {
 }): ContentReportRecord {
   const id = `rpt_${crypto.randomUUID().slice(0, 12)}`;
   const ts = nowIso();
-  db.prepare(`
-    INSERT INTO content_reports (
-      id, story_id, chapter_id, reporter_user_id, reporter_label,
-      reason, details, status, admin_notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?)
-  `).run(
-    id,
-    input.storyId,
-    input.chapterId ?? null,
-    input.reporterUserId ?? null,
-    input.reporterLabel ?? null,
-    input.reason,
-    (input.details ?? '').trim(),
-    ts,
-    ts
-  );
-  const row = db
-    .prepare(`
-      SELECT cr.*, s.title AS story_title, ch.title AS chapter_title
-      FROM content_reports cr
-      LEFT JOIN stories s ON s.id = cr.story_id
-      LEFT JOIN chapters ch ON ch.id = cr.chapter_id
-      WHERE cr.id = ?
-    `)
-    .get(id) as unknown as ContentReportRow;
-  return mapContentReport(row);
+  orm
+    .insert(schema.contentReports)
+    .values({
+      id,
+      storyId: input.storyId,
+      chapterId: input.chapterId ?? null,
+      reporterUserId: input.reporterUserId ?? null,
+      reporterLabel: input.reporterLabel ?? null,
+      reason: input.reason,
+      details: (input.details ?? '').trim(),
+      status: 'open',
+      adminNotes: '',
+      createdAt: ts,
+      updatedAt: ts,
+    })
+    .run();
+
+  const row = orm
+    .select({
+      report: schema.contentReports,
+      storyTitle: schema.stories.title,
+      chapterTitle: schema.chapters.title,
+    })
+    .from(schema.contentReports)
+    .leftJoin(schema.stories, eq(schema.stories.id, schema.contentReports.storyId))
+    .leftJoin(schema.chapters, eq(schema.chapters.id, schema.contentReports.chapterId))
+    .where(eq(schema.contentReports.id, id))
+    .get()!;
+
+  return {
+    id: row.report.id,
+    storyId: row.report.storyId,
+    storyTitle: row.storyTitle ?? null,
+    chapterId: row.report.chapterId,
+    chapterTitle: row.chapterTitle ?? null,
+    reporterUserId: row.report.reporterUserId,
+    reporterLabel: row.report.reporterLabel,
+    reason: VALID_REPORT_REASONS.has(row.report.reason as ReportReason)
+      ? (row.report.reason as ReportReason)
+      : 'other',
+    details: row.report.details ?? '',
+    status: VALID_REPORT_STATUSES.has(row.report.status as ReportStatus)
+      ? (row.report.status as ReportStatus)
+      : 'open',
+    adminNotes: row.report.adminNotes ?? '',
+    resolvedBy: row.report.resolvedBy,
+    resolvedAt: row.report.resolvedAt,
+    createdAt: row.report.createdAt,
+    updatedAt: row.report.updatedAt,
+  };
 }
 
 export function getOpenReportsCount(): number {
-  const row = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM content_reports WHERE status IN ('open', 'in_review')`)
-    .get() as unknown as { cnt: number };
+  const row = orm
+    .select({ cnt: count() })
+    .from(schema.contentReports)
+    .where(inArray(schema.contentReports.status, ['open', 'in_review']))
+    .get();
   return Number(row?.cnt ?? 0);
 }
 
@@ -4585,57 +4617,79 @@ export function listContentReports(params: {
 }): PaginatedResult<ContentReportRecord> & { openCount: number } {
   const page = Math.max(1, Math.floor(params.page ?? 1));
   const pageSize = Math.min(50, Math.max(5, Math.floor(params.pageSize ?? 15)));
-  const conditions: string[] = [];
-  const values: Array<string | number> = [];
+  const conditions = [];
 
   if (params.status && VALID_REPORT_STATUSES.has(params.status as ReportStatus)) {
-    conditions.push('cr.status = ?');
-    values.push(params.status);
+    conditions.push(eq(schema.contentReports.status, params.status));
   }
   if (params.reason && VALID_REPORT_REASONS.has(params.reason as ReportReason)) {
-    conditions.push('cr.reason = ?');
-    values.push(params.reason);
+    conditions.push(eq(schema.contentReports.reason, params.reason));
   }
   if (params.search && params.search.trim()) {
-    const pattern = `%${params.search.trim()}%`;
+    const pattern = `%${params.search.trim().toLowerCase()}%`;
     conditions.push(
-      `(LOWER(COALESCE(s.title, '')) LIKE LOWER(?) OR LOWER(COALESCE(ch.title, '')) LIKE LOWER(?) OR LOWER(cr.details) LIKE LOWER(?) OR LOWER(COALESCE(cr.reporter_label, '')) LIKE LOWER(?))`
+      or(
+        sql`LOWER(COALESCE(${schema.stories.title}, '')) LIKE ${pattern}`,
+        sql`LOWER(COALESCE(${schema.chapters.title}, '')) LIKE ${pattern}`,
+        sql`LOWER(${schema.contentReports.details}) LIKE ${pattern}`,
+        sql`LOWER(COALESCE(${schema.contentReports.reporterLabel}, '')) LIKE ${pattern}`
+      )!
     );
-    values.push(pattern, pattern, pattern, pattern);
   }
 
-  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const total = Number(
-    (
-      db
-        .prepare(`
-          SELECT COUNT(*) AS cnt
-          FROM content_reports cr
-          LEFT JOIN stories s ON s.id = cr.story_id
-          LEFT JOIN chapters ch ON ch.id = cr.chapter_id
-          ${whereSql}
-        `)
-        .get(...values) as unknown as { cnt: number }
-    ).cnt
-  );
+  const whereExpr = conditions.length > 0 ? and(...conditions) : undefined;
+  const totalRow = orm
+    .select({ cnt: count() })
+    .from(schema.contentReports)
+    .leftJoin(schema.stories, eq(schema.stories.id, schema.contentReports.storyId))
+    .leftJoin(schema.chapters, eq(schema.chapters.id, schema.contentReports.chapterId))
+    .where(whereExpr)
+    .get();
+  const total = Number(totalRow?.cnt ?? 0);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const safePage = Math.min(page, totalPages);
   const offset = (safePage - 1) * pageSize;
 
-  const rows = db
-    .prepare(`
-      SELECT cr.*, s.title AS story_title, ch.title AS chapter_title
-      FROM content_reports cr
-      LEFT JOIN stories s ON s.id = cr.story_id
-      LEFT JOIN chapters ch ON ch.id = cr.chapter_id
-      ${whereSql}
-      ORDER BY CASE cr.status WHEN 'open' THEN 0 WHEN 'in_review' THEN 1 ELSE 2 END, cr.created_at DESC
-      LIMIT ? OFFSET ?
-    `)
-    .all(...values, pageSize, offset) as unknown as ContentReportRow[];
+  const rows = orm
+    .select({
+      report: schema.contentReports,
+      storyTitle: schema.stories.title,
+      chapterTitle: schema.chapters.title,
+    })
+    .from(schema.contentReports)
+    .leftJoin(schema.stories, eq(schema.stories.id, schema.contentReports.storyId))
+    .leftJoin(schema.chapters, eq(schema.chapters.id, schema.contentReports.chapterId))
+    .where(whereExpr)
+    .orderBy(
+      sql`CASE ${schema.contentReports.status} WHEN 'open' THEN 0 WHEN 'in_review' THEN 1 ELSE 2 END`,
+      desc(schema.contentReports.createdAt)
+    )
+    .limit(pageSize)
+    .offset(offset)
+    .all();
 
   return {
-    items: rows.map(mapContentReport),
+    items: rows.map((row) => ({
+      id: row.report.id,
+      storyId: row.report.storyId,
+      storyTitle: row.storyTitle ?? null,
+      chapterId: row.report.chapterId,
+      chapterTitle: row.chapterTitle ?? null,
+      reporterUserId: row.report.reporterUserId,
+      reporterLabel: row.report.reporterLabel,
+      reason: VALID_REPORT_REASONS.has(row.report.reason as ReportReason)
+        ? (row.report.reason as ReportReason)
+        : 'other',
+      details: row.report.details ?? '',
+      status: VALID_REPORT_STATUSES.has(row.report.status as ReportStatus)
+        ? (row.report.status as ReportStatus)
+        : 'open',
+      adminNotes: row.report.adminNotes ?? '',
+      resolvedBy: row.report.resolvedBy,
+      resolvedAt: row.report.resolvedAt,
+      createdAt: row.report.createdAt,
+      updatedAt: row.report.updatedAt,
+    })),
     total,
     page: safePage,
     pageSize,
@@ -4654,24 +4708,29 @@ export function updateContentReport(
   }
 ): { report: ContentReportRecord; actionApplied: string } | null {
   return runInTransaction(() => {
-    const current = db
-      .prepare('SELECT * FROM content_reports WHERE id = ?')
-      .get(reportId) as unknown as ContentReportRow | undefined;
+    const current = orm
+      .select()
+      .from(schema.contentReports)
+      .where(eq(schema.contentReports.id, reportId))
+      .get();
     if (!current) return null;
 
     const ts = nowIso();
     let actionApplied = 'none';
-    if (patch.moderationAction === 'unpublish_chapter' && current.chapter_id) {
-      db.prepare(`UPDATE chapters SET is_published = 0, updated_at = ? WHERE id = ?`).run(
-        ts,
-        current.chapter_id
-      );
-      touchStory(current.story_id);
+    if (patch.moderationAction === 'unpublish_chapter' && current.chapterId) {
+      orm
+        .update(schema.chapters)
+        .set({ isPublished: 0, updatedAt: ts })
+        .where(eq(schema.chapters.id, current.chapterId))
+        .run();
+      touchStory(current.storyId);
       actionApplied = 'unpublish_chapter';
     } else if (patch.moderationAction === 'deactivate_story') {
-      db.prepare(
-        `UPDATE stories SET status = 'inactive', is_published = 0, updated_at = ? WHERE id = ?`
-      ).run(ts, current.story_id);
+      orm
+        .update(schema.stories)
+        .set({ status: 'inactive', isPublished: 0, updatedAt: ts })
+        .where(eq(schema.stories.id, current.storyId))
+        .run();
       actionApplied = 'deactivate_story';
     }
 
@@ -4683,32 +4742,56 @@ export function updateContentReport(
         ? (current.status as ReportStatus)
         : 'open');
     const isTerminal = nextStatus === 'resolved' || nextStatus === 'dismissed';
-    const nextNotes = patch.adminNotes !== undefined ? patch.adminNotes.trim() : current.admin_notes;
+    const nextNotes = patch.adminNotes !== undefined ? patch.adminNotes.trim() : current.adminNotes;
 
-    db.prepare(`
-      UPDATE content_reports
-      SET status = ?, admin_notes = ?, resolved_by = ?, resolved_at = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      nextStatus,
-      nextNotes,
-      isTerminal ? patch.resolvedBy ?? current.resolved_by : null,
-      isTerminal ? current.resolved_at ?? ts : null,
-      ts,
-      reportId
-    );
+    orm
+      .update(schema.contentReports)
+      .set({
+        status: nextStatus,
+        adminNotes: nextNotes,
+        resolvedBy: isTerminal ? patch.resolvedBy ?? current.resolvedBy : null,
+        resolvedAt: isTerminal ? current.resolvedAt ?? ts : null,
+        updatedAt: ts,
+      })
+      .where(eq(schema.contentReports.id, reportId))
+      .run();
 
-    const updatedRow = db
-      .prepare(`
-        SELECT cr.*, s.title AS story_title, ch.title AS chapter_title
-        FROM content_reports cr
-        LEFT JOIN stories s ON s.id = cr.story_id
-        LEFT JOIN chapters ch ON ch.id = cr.chapter_id
-        WHERE cr.id = ?
-      `)
-      .get(reportId) as unknown as ContentReportRow;
+    const updated = orm
+      .select({
+        report: schema.contentReports,
+        storyTitle: schema.stories.title,
+        chapterTitle: schema.chapters.title,
+      })
+      .from(schema.contentReports)
+      .leftJoin(schema.stories, eq(schema.stories.id, schema.contentReports.storyId))
+      .leftJoin(schema.chapters, eq(schema.chapters.id, schema.contentReports.chapterId))
+      .where(eq(schema.contentReports.id, reportId))
+      .get()!;
 
-    return { report: mapContentReport(updatedRow), actionApplied };
+    return {
+      report: {
+        id: updated.report.id,
+        storyId: updated.report.storyId,
+        storyTitle: updated.storyTitle ?? null,
+        chapterId: updated.report.chapterId,
+        chapterTitle: updated.chapterTitle ?? null,
+        reporterUserId: updated.report.reporterUserId,
+        reporterLabel: updated.report.reporterLabel,
+        reason: VALID_REPORT_REASONS.has(updated.report.reason as ReportReason)
+          ? (updated.report.reason as ReportReason)
+          : 'other',
+        details: updated.report.details ?? '',
+        status: VALID_REPORT_STATUSES.has(updated.report.status as ReportStatus)
+          ? (updated.report.status as ReportStatus)
+          : 'open',
+        adminNotes: updated.report.adminNotes ?? '',
+        resolvedBy: updated.report.resolvedBy,
+        resolvedAt: updated.report.resolvedAt,
+        createdAt: updated.report.createdAt,
+        updatedAt: updated.report.updatedAt,
+      },
+      actionApplied,
+    };
   });
 }
 
@@ -4777,13 +4860,18 @@ function mergeSiteConfig(raw: Partial<SiteConfig> | null | undefined): SiteConfi
 }
 
 export function getSiteConfig(): SiteConfig {
-  const row = db
-    .prepare('SELECT value_json, updated_at FROM site_settings WHERE key = ?')
-    .get(SITE_CONFIG_KEY) as unknown as { value_json: string; updated_at: string } | undefined;
+  const row = orm
+    .select({
+      valueJson: schema.siteSettings.valueJson,
+      updatedAt: schema.siteSettings.updatedAt,
+    })
+    .from(schema.siteSettings)
+    .where(eq(schema.siteSettings.key, SITE_CONFIG_KEY))
+    .get();
   if (!row) return { ...DEFAULT_SITE_CONFIG };
   try {
-    const parsed = JSON.parse(row.value_json) as Partial<SiteConfig>;
-    return { ...mergeSiteConfig(parsed), updatedAt: row.updated_at };
+    const parsed = JSON.parse(row.valueJson) as Partial<SiteConfig>;
+    return { ...mergeSiteConfig(parsed), updatedAt: row.updatedAt };
   } catch {
     return { ...DEFAULT_SITE_CONFIG };
   }
@@ -4803,14 +4891,23 @@ export function updateSiteConfig(
     },
   });
   const ts = nowIso();
-  db.prepare(`
-    INSERT INTO site_settings (key, value_json, updated_by, updated_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(key) DO UPDATE SET
-      value_json = excluded.value_json,
-      updated_by = excluded.updated_by,
-      updated_at = excluded.updated_at
-  `).run(SITE_CONFIG_KEY, JSON.stringify(next), updatedBy, ts);
+  orm
+    .insert(schema.siteSettings)
+    .values({
+      key: SITE_CONFIG_KEY,
+      valueJson: JSON.stringify(next),
+      updatedBy,
+      updatedAt: ts,
+    })
+    .onConflictDoUpdate({
+      target: schema.siteSettings.key,
+      set: {
+        valueJson: JSON.stringify(next),
+        updatedBy,
+        updatedAt: ts,
+      },
+    })
+    .run();
   return { ...next, updatedAt: ts };
 }
 
@@ -4858,11 +4955,33 @@ function mapPromoCode(row: PromoCodeRow): PromoCodeRecord {
   };
 }
 
+function mapDrizzlePromoCode(row: typeof schema.promoCodes.$inferSelect): PromoCodeRecord {
+  const discountType = VALID_PROMO_TYPES.has(row.discountType as PromoDiscountType)
+    ? (row.discountType as PromoDiscountType)
+    : 'percent';
+  return {
+    id: row.id,
+    code: row.code,
+    discountType,
+    value: Number(row.value),
+    maxUses: row.maxUses === null ? null : Number(row.maxUses),
+    usedCount: Number(row.usedCount),
+    expiresAt: row.expiresAt,
+    active: Boolean(row.active),
+    notes: row.notes ?? '',
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
 export function listPromoCodes(): PromoCodeRecord[] {
-  const rows = db
-    .prepare('SELECT * FROM promo_codes ORDER BY created_at DESC')
-    .all() as unknown as PromoCodeRow[];
-  return rows.map(mapPromoCode);
+  const rows = orm
+    .select()
+    .from(schema.promoCodes)
+    .orderBy(desc(schema.promoCodes.createdAt))
+    .all();
+  return rows.map(mapDrizzlePromoCode);
 }
 
 export function createPromoCode(input: {
@@ -4878,28 +4997,29 @@ export function createPromoCode(input: {
   const id = `promo_${crypto.randomUUID().slice(0, 12)}`;
   const normalizedCode = input.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
   const ts = nowIso();
-  db.prepare(`
-    INSERT INTO promo_codes (
-      id, code, discount_type, value, max_uses, used_count,
-      expires_at, active, notes, created_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    normalizedCode,
-    input.discountType,
-    Math.max(1, Math.round(input.value)),
-    input.maxUses && input.maxUses > 0 ? Math.round(input.maxUses) : null,
-    input.expiresAt?.trim() ? input.expiresAt.trim() : null,
-    input.active === false ? 0 : 1,
-    (input.notes ?? '').trim(),
-    input.createdBy ?? null,
-    ts,
-    ts
-  );
-  const row = db
-    .prepare('SELECT * FROM promo_codes WHERE id = ?')
-    .get(id) as unknown as PromoCodeRow;
-  return mapPromoCode(row);
+  orm
+    .insert(schema.promoCodes)
+    .values({
+      id,
+      code: normalizedCode,
+      discountType: input.discountType,
+      value: Math.max(1, Math.round(input.value)),
+      maxUses: input.maxUses && input.maxUses > 0 ? Math.round(input.maxUses) : null,
+      usedCount: 0,
+      expiresAt: input.expiresAt?.trim() ? input.expiresAt.trim() : null,
+      active: input.active === false ? 0 : 1,
+      notes: (input.notes ?? '').trim(),
+      createdBy: input.createdBy ?? null,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+    .run();
+  const row = orm
+    .select()
+    .from(schema.promoCodes)
+    .where(eq(schema.promoCodes.id, id))
+    .get()!;
+  return mapDrizzlePromoCode(row);
 }
 
 export function updatePromoCode(
@@ -4911,39 +5031,47 @@ export function updatePromoCode(
     notes?: string;
   }
 ): PromoCodeRecord | null {
-  const current = db
-    .prepare('SELECT * FROM promo_codes WHERE id = ?')
-    .get(promoId) as unknown as PromoCodeRow | undefined;
+  const current = orm
+    .select()
+    .from(schema.promoCodes)
+    .where(eq(schema.promoCodes.id, promoId))
+    .get();
   if (!current) return null;
   const ts = nowIso();
-  db.prepare(`
-    UPDATE promo_codes
-    SET active = ?, max_uses = ?, expires_at = ?, notes = ?, updated_at = ?
-    WHERE id = ?
-  `).run(
-    patch.active !== undefined ? (patch.active ? 1 : 0) : current.active,
-    patch.maxUses !== undefined
-      ? patch.maxUses && patch.maxUses > 0
-        ? Math.round(patch.maxUses)
-        : null
-      : current.max_uses,
-    patch.expiresAt !== undefined
-      ? patch.expiresAt && patch.expiresAt.trim()
-        ? patch.expiresAt.trim()
-        : null
-      : current.expires_at,
-    patch.notes !== undefined ? patch.notes.trim() : current.notes,
-    ts,
-    promoId
-  );
-  const row = db
-    .prepare('SELECT * FROM promo_codes WHERE id = ?')
-    .get(promoId) as unknown as PromoCodeRow;
-  return mapPromoCode(row);
+  orm
+    .update(schema.promoCodes)
+    .set({
+      active: patch.active !== undefined ? (patch.active ? 1 : 0) : current.active,
+      maxUses:
+        patch.maxUses !== undefined
+          ? patch.maxUses && patch.maxUses > 0
+            ? Math.round(patch.maxUses)
+            : null
+          : current.maxUses,
+      expiresAt:
+        patch.expiresAt !== undefined
+          ? patch.expiresAt && patch.expiresAt.trim()
+            ? patch.expiresAt.trim()
+            : null
+          : current.expiresAt,
+      notes: patch.notes !== undefined ? patch.notes.trim() : current.notes,
+      updatedAt: ts,
+    })
+    .where(eq(schema.promoCodes.id, promoId))
+    .run();
+  const row = orm
+    .select()
+    .from(schema.promoCodes)
+    .where(eq(schema.promoCodes.id, promoId))
+    .get()!;
+  return mapDrizzlePromoCode(row);
 }
 
 export function deletePromoCode(promoId: string): boolean {
-  const res = db.prepare('DELETE FROM promo_codes WHERE id = ?').run(promoId);
+  const res = orm
+    .delete(schema.promoCodes)
+    .where(eq(schema.promoCodes.id, promoId))
+    .run();
   return Number(res.changes ?? 0) > 0;
 }
 
@@ -4976,19 +5104,21 @@ function validatePromoCodeInternal(
   if (!normalizedCode) {
     return { valid: false, error: 'Enter a promo code.', result: emptyResult };
   }
-  const row = db
-    .prepare('SELECT * FROM promo_codes WHERE UPPER(code) = ?')
-    .get(normalizedCode) as unknown as PromoCodeRow | undefined;
+  const row = orm
+    .select()
+    .from(schema.promoCodes)
+    .where(sql`UPPER(${schema.promoCodes.code}) = ${normalizedCode}`)
+    .get();
   if (!row) {
     return { valid: false, error: 'Promo code not found.', result: emptyResult };
   }
   if (!row.active) {
     return { valid: false, error: 'This promo code is no longer active.', result: emptyResult };
   }
-  if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+  if (row.expiresAt && new Date(row.expiresAt).getTime() < Date.now()) {
     return { valid: false, error: 'This promo code has expired.', result: emptyResult };
   }
-  if (row.max_uses !== null && row.used_count >= row.max_uses) {
+  if (row.maxUses !== null && row.usedCount >= row.maxUses) {
     return {
       valid: false,
       error: 'This promo code has reached its redemption limit.',
@@ -4996,9 +5126,17 @@ function validatePromoCodeInternal(
     };
   }
   if (userId) {
-    const already = db
-      .prepare('SELECT 1 FROM promo_redemptions WHERE promo_id = ? AND user_id = ? LIMIT 1')
-      .get(row.id, userId);
+    const already = orm
+      .select({ id: schema.promoRedemptions.id })
+      .from(schema.promoRedemptions)
+      .where(
+        and(
+          eq(schema.promoRedemptions.promoId, row.id),
+          eq(schema.promoRedemptions.userId, userId)
+        )
+      )
+      .limit(1)
+      .get();
     if (already) {
       return {
         valid: false,
@@ -5008,7 +5146,7 @@ function validatePromoCodeInternal(
     }
   }
 
-  const promo = mapPromoCode(row);
+  const promo = mapDrizzlePromoCode(row);
   let discountCents = 0;
   let finalAmountCents = originalAmountCents;
   let bonusDays = 0;

@@ -105,6 +105,25 @@ Goal: Give admins full moderation, site-wide configuration, audit visibility, an
 
 ---
 
+## ORM Foundation — Drizzle ORM (Added After Phase 1)
+Goal: Introduce lightweight, zero-native-addon **Drizzle ORM** over the existing Node built-in `node:sqlite` (`DatabaseSync`) connection so all new tables and future migrations (e.g., SQLite → PostgreSQL) share a single typed schema.
+
+### Completed Now
+- [x] Install `drizzle-orm` and `drizzle-kit` (pure JS/TS — no native C++ addons needed on Windows/Node 24 or Linux/Node 22).
+- [x] Define complete single-source-of-truth schema in `server/schema.ts` mirroring all 23 existing SQLite tables and indexes 1-to-1.
+- [x] Implement lightweight synchronous `node:sqlite` Drizzle adapter in `server/drizzle.ts` (`createNodeSqliteDrizzle`) sharing the existing `DatabaseSync` instance, WAL mode, and foreign keys.
+- [x] Add `drizzle.config.ts` and npm scripts: `npm run db:generate`, `npm run db:push`, `npm run db:check`, `npm run db:studio`.
+- [x] Export `orm` and `schema` from `server/db.ts` and migrate all Phase 1 repository functions (`content_reports`, `site_settings`, `promo_codes`, `promo_redemptions` reads/writes) to Drizzle query builders as the reference pattern.
+
+### Incremental Legacy Migration & Future Postgres Swap
+- [ ] *(Optional, incremental)* Migrate remaining legacy Phase 0 / core `db.prepare(...)` functions in `server/db.ts` (stories, chapters, users, sessions, billing, audit logs) to `orm` module-by-module as they are touched.
+- [ ] *(When migrating to PostgreSQL later)*
+  1. Swap `drizzle-orm/sqlite-core` builders in `server/schema.ts` → `drizzle-orm/pg-core` (`pgTable`, `text`, `integer`, `real`, `timestamp`, etc.).
+  2. Swap `server/drizzle.ts` adapter (`node:sqlite`) → `drizzle-orm/node-postgres` (`pg`) or `postgres-js` and convert exported repository functions to `async/await`.
+  3. Generate initial Postgres migration via `npm run db:generate` and apply with `npm run db:push`, then run a one-shot data copy script from `data/kathaakaar.sqlite`.
+
+---
+
 ## Phase 2 — Reader Experience & Retention
 Goal: Deepen day-to-day reading engagement with translation, personal library tools, discussions, and reading habits.
 
@@ -117,7 +136,7 @@ Goal: Deepen day-to-day reading engagement with translation, personal library to
 - [ ] ReaderView toggle button near the top header (`Translate` → target language picker → `Show original`).
 
 ### 2.2 Bookshelves, Bookmarks & Highlights
-- [ ] Add SQLite tables:
+- [ ] Define new tables in `server/schema.ts` (Drizzle ORM) and query via `orm` (mirroring `CREATE TABLE IF NOT EXISTS` bootstrap until migrations fully replace manual DDL):
   - `user_bookshelves` (`user_id`, `story_id`, `shelf` [`want_to_read` | `reading` | `favorites`], `created_at`)
   - `user_bookmarks` (`id`, `user_id`, `story_id`, `chapter_id`, `paragraph_index`, `snippet`, `note`, `created_at`)
   - `user_highlights` (`id`, `user_id`, `story_id`, `chapter_id`, `start_offset`, `end_offset`, `text`, `color`, `note`, `created_at`)
@@ -126,12 +145,12 @@ Goal: Deepen day-to-day reading engagement with translation, personal library to
 
 ### 2.3 Chapter Comments & Reader Discussions
 - [ ] Feature-flagged via `enableComments` site setting.
-- [ ] Add `chapter_comments` table (`id`, `story_id`, `chapter_id`, `user_id`, `parent_id`, `body`, `status` [`visible` | `hidden` | `deleted`], `created_at`, `updated_at`).
+- [ ] Add `chapter_comments` table in `server/schema.ts` (Drizzle ORM) and query via `orm` (`id`, `story_id`, `chapter_id`, `user_id`, `parent_id`, `body`, `status` [`visible` | `hidden` | `deleted`], `created_at`, `updated_at`).
 - [ ] Backend routes: `GET /api/chapters/:id/comments`, `POST /api/chapters/:id/comments`, `DELETE /api/comments/:id` (owner/author/admin), `POST /api/comments/:id/report` (links into Phase 1 moderation queue!).
 - [ ] Clean, collapsible end-of-chapter discussion panel in `ReaderView` with one-level replies, author badge, and report/delete actions.
 
 ### 2.4 Reading Streaks, Stats & Goals
-- [ ] Add `reading_activity_days` table (`user_id`, `activity_date`, `chapters_read`, `words_read`, `minutes_estimated`) updated automatically when chapters are marked read or progress advances.
+- [ ] Add `reading_activity_days` table in `server/schema.ts` (Drizzle ORM) and query via `orm` (`user_id`, `activity_date`, `chapters_read`, `words_read`, `minutes_estimated`) updated automatically when chapters are marked read or progress advances.
 - [ ] Compute current streak, longest streak, monthly chapters read, total words read, top genres/languages.
 - [ ] Display compact Reading Stats & optional monthly chapter goal inside Account Profile modal and Library greeting shelf.
 
@@ -145,24 +164,24 @@ Goal: Give writers a dedicated studio hub (`/author/*`) with analytics, scheduli
 - [ ] Keep `/author/stories/:storyId/edit` launching the existing `MonacoChapterEditor` + `ChapterSidebar` cleanly.
 
 ### 3.2 Author Analytics Dashboard (`/author/analytics`)
-- [ ] Add `chapter_read_events` / scroll depth summary table (`story_id`, `chapter_id`, `user_key`, `max_scroll_pct`, `completed`, `updated_at`) for drop-off tracking without violating privacy.
-- [ ] Backend endpoint `GET /api/author/analytics` (scoped strictly to owned/co-authored stories; admins can inspect all).
+- [ ] Add `chapter_read_events` / scroll depth summary table in `server/schema.ts` (Drizzle ORM) (`story_id`, `chapter_id`, `user_key`, `max_scroll_pct`, `completed`, `updated_at`) for drop-off tracking without violating privacy.
+- [ ] Backend endpoint `GET /api/author/analytics` using Drizzle `orm` queries (scoped strictly to owned/co-authored stories; admins can inspect all).
 - [ ] Clean visual cards & simple bar/funnel charts (views, likes/dislikes ratio, completion rate, per-chapter drop-off).
 
 ### 3.3 Scheduled Publishing (`/author/schedule`)
-- [ ] Add `scheduled_publish_at` (ISO timestamp, nullable) column to `chapters` (and optionally `stories`).
-- [ ] Lightweight server interval job (`server/scheduler.ts`, runs every 60s, safe/idempotent) that publishes due chapters, updates story word/chapter stats, records an audit log entry, and triggers follower notifications.
+- [ ] Add `scheduled_publish_at` (ISO timestamp, nullable) column to `chapters` (and optionally `stories`) in `server/schema.ts` + safe migration.
+- [ ] Lightweight server interval job (`server/scheduler.ts`, runs every 60s, safe/idempotent) using Drizzle `orm` to publish due chapters, update story word/chapter stats, record an audit log entry, and trigger follower notifications.
 - [ ] UI date/time picker in chapter/story publish controls + `/author/schedule` calendar/list view to reschedule or cancel.
 
 ### 3.4 Follow Authors & New-Chapter Alerts
 - [ ] Feature-flagged via `enableFollows` site setting.
-- [ ] Add `author_follows` (`follower_user_id`, `author_user_id`, `created_at`) and `notifications` (`id`, `user_id`, `type`, `title`, `body`, `link_path`, `is_read`, `created_at`) tables.
+- [ ] Add `author_follows` (`follower_user_id`, `author_user_id`, `created_at`) and `notifications` (`id`, `user_id`, `type`, `title`, `body`, `link_path`, `is_read`, `created_at`) tables in `server/schema.ts` (Drizzle ORM) and query via `orm`.
 - [ ] Follow/Following toggle button on `AuthorTooltip` and author headers.
 - [ ] Emit notifications when a followed author publishes a new story or chapter (immediate or scheduled).
 - [ ] In-app bell notification dropdown in `TopControlBar` with mark-read / mark-all-read and direct route link.
 
 ### 3.5 Co-Authors & Editorial Review Workflow
-- [ ] Add `story_collaborators` table (`story_id`, `user_id`, `role` [`co_author` | `editor`], `invited_by`, `created_at`) and `review_status` (`none` | `in_review` | `changes_requested` | `approved`) + `review_notes` on `chapters`/`stories`.
+- [ ] Add `story_collaborators` table (`story_id`, `user_id`, `role` [`co_author` | `editor`], `invited_by`, `created_at`) and `review_status` (`none` | `in_review` | `changes_requested` | `approved`) + `review_notes` on `chapters`/`stories` in `server/schema.ts` (Drizzle ORM).
 - [ ] Extend `canManageStory` / `ensureCanManageStory` permission checks to respect collaborators appropriately (e.g., co-authors can edit drafts, editors can review/approve/comment).
 - [ ] UI panel in Story Settings / Author Studio to add/remove collaborators by username/email and submit/approve chapters for review.
 
