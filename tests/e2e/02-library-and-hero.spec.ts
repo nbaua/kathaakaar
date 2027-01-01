@@ -22,15 +22,21 @@ test.describe('Library, hero carousel, covers, tooltip & filters', () => {
     await tabs.nth(1).click();
     await expect(tabs.nth(1)).toHaveAttribute('aria-selected', 'true');
 
-    // Wait for visible images to settle and verify none are broken
-    await page.waitForTimeout(400);
-    const brokenImages = await page.evaluate(() => {
-      const imgs = Array.from(document.querySelectorAll('img'));
-      return imgs
-        .filter((img) => img.offsetParent !== null && (!img.complete || img.naturalWidth === 0))
-        .map((img) => img.getAttribute('src'));
-    });
-    expect(brokenImages).toEqual([]);
+    // Wait for all visible images (including the newly selected hero cover) to finish loading
+    await expect
+      .poll(
+        () =>
+          page.evaluate(() => {
+            const imgs = Array.from(document.querySelectorAll('img'));
+            return imgs
+              .filter(
+                (img) => img.offsetParent !== null && (!img.complete || img.naturalWidth === 0)
+              )
+              .map((img) => img.getAttribute('src'));
+          }),
+        { timeout: 10_000 }
+      )
+      .toEqual([]);
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

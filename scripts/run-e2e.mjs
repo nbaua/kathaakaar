@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -11,12 +11,10 @@ const BASE_URL = externalBaseUrl ?? `http://127.0.0.1:${E2E_PORT}`;
 const TMP_DIR = path.resolve(process.cwd(), '.e2e-tmp');
 const SRC_DB = path.resolve(process.cwd(), 'data', 'kathaakaar.sqlite');
 const TEST_DB = path.resolve(TMP_DIR, 'kathaakaar.sqlite');
-const TSX_BIN = path.resolve(
-  process.cwd(),
-  'node_modules',
-  '.bin',
-  process.platform === 'win32' ? 'tsx.cmd' : 'tsx'
-);
+
+const TSX_CLI = path.resolve(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
+const PW_CLI = path.resolve(process.cwd(), 'node_modules', '@playwright', 'test', 'cli.js');
+const IS_WIN = process.platform === 'win32';
 
 function cleanupTmp() {
   try {
@@ -44,12 +42,23 @@ async function waitForHealth(url, timeoutMs = 30_000) {
 
 function runPlaywright(args, env) {
   return new Promise((resolve) => {
-    const child = spawn('npx', ['playwright', 'test', ...args], {
-      stdio: 'inherit',
-      env,
-    });
+    // Invoking Node directly avoids Windows EINVAL errors when spawning .cmd shims
+    // and safely handles spaces in project paths (e.g. "E:\AI Projects\...").
+    const child = fs.existsSync(PW_CLI)
+      ? spawn(process.execPath, [PW_CLI, 'test', ...args], {
+          stdio: 'inherit',
+          env,
+        })
+      : spawn(IS_WIN ? 'npx.cmd' : 'npx', ['playwright', 'test', ...args], {
+          stdio: 'inherit',
+          shell: IS_WIN,
+          env,
+        });
     child.on('exit', (code) => resolve(code ?? 1));
-    child.on('error', () => resolve(1));
+    child.on('error', (err) => {
+      console.error('Failed to launch Playwright:', err.message);
+      resolve(1);
+    });
   });
 }
 
@@ -79,21 +88,28 @@ async function main() {
     console.log(`Snapshot copied to ${TEST_DB}`);
   }
 
-  const useDirectTsx = fs.existsSync(TSX_BIN);
-  const server = spawn(
-    useDirectTsx ? TSX_BIN : (process.platform === 'win32' ? 'npx.cmd' : 'npx'),
-    useDirectTsx ? ['server.ts'] : ['tsx', 'server.ts'],
-    {
-      detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        PORT: String(E2E_PORT),
-        DISABLE_HMR: 'true',
-        KATHAAKAAR_DB_PATH: TEST_DB,
-      },
-    }
-  );
+  const server = fs.existsSync(TSX_CLI)
+    ? spawn(process.execPath, [TSX_CLI, 'server.ts'], {
+        detached: !IS_WIN,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PORT: String(E2E_PORT),
+          DISABLE_HMR: 'true',
+          KATHAAKAAR_DB_PATH: TEST_DB,
+        },
+      })
+    : spawn(IS_WIN ? 'npx.cmd' : 'npx', ['tsx', 'server.ts'], {
+        detached: !IS_WIN,
+        shell: IS_WIN,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PORT: String(E2E_PORT),
+          DISABLE_HMR: 'true',
+          KATHAAKAAR_DB_PATH: TEST_DB,
+        },
+      });
 
   let serverOutput = '';
   server.stdout.on('data', (chunk) => {
@@ -106,10 +122,10 @@ async function main() {
   const stopServer = () => {
     if (!server.pid) return;
     try {
-      if (process.platform !== 'win32') {
-        process.kill(-server.pid, 'SIGTERM');
+      if (IS_WIN) {
+        spawnSync('taskkill', ['/pid', String(server.pid), '/T', '/F'], { stdio: 'ignore' });
       } else {
-        server.kill('SIGTERM');
+        process.kill(-server.pid, 'SIGTERM');
       }
     } catch {
       // already exited
