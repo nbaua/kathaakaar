@@ -9,17 +9,25 @@ import {
   Crown,
   ExternalLink,
   EyeOff,
+  Flag,
   LayoutDashboard,
   Loader2,
   RefreshCw,
+  ScrollText,
   Search,
+  Settings,
   ShieldCheck,
   Tag,
+  Ticket,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { api, ApiError } from '../api';
+import { AdminLogsTab } from './admin/AdminLogsTab';
+import { AdminModerationTab } from './admin/AdminModerationTab';
+import { AdminPromosTab } from './admin/AdminPromosTab';
+import { AdminSettingsTab } from './admin/AdminSettingsTab';
 import { ConfirmDialog } from './ConfirmDialog';
 import { formatPrice } from '../types';
 import type {
@@ -31,6 +39,7 @@ import type {
   AuthUser,
   BillingPlans,
   PaginatedResult,
+  SiteConfig,
   StoryStatus,
   SubscriptionPayment,
   UserRole,
@@ -42,6 +51,7 @@ interface AdminDashboardProps {
   onTabChange?: (tab: AdminTab) => void;
   onOpenStory: (storyId: string) => void;
   onPlansUpdated: (plans: BillingPlans) => void;
+  onSiteConfigUpdated?: (config: SiteConfig) => void;
   onStoriesChanged: () => void;
   onToast: (message: string) => void;
 }
@@ -97,6 +107,7 @@ export function AdminDashboard({
   onTabChange,
   onOpenStory,
   onPlansUpdated,
+  onSiteConfigUpdated,
   onStoriesChanged,
   onToast,
 }: AdminDashboardProps) {
@@ -107,6 +118,21 @@ export function AdminDashboard({
     onTabChange?.(next);
   };
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [openReportsCount, setOpenReportsCount] = useState<number>(0);
+  const [refreshToken, setRefreshToken] = useState<number>(0);
+
+  const loadOpenReportsCount = useCallback(async () => {
+    try {
+      const res = await api.getAdminOpenReportsCount();
+      setOpenReportsCount(res.openCount);
+    } catch {
+      // non-fatal badge lookup
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOpenReportsCount();
+  }, [loadOpenReportsCount]);
 
   // Overview state
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -439,6 +465,8 @@ export function AdminDashboard({
   };
 
   const refreshActiveTab = () => {
+    setRefreshToken((n) => n + 1);
+    void loadOpenReportsCount();
     if (tab === 'overview') void loadOverview();
     if (tab === 'stories') void loadStories();
     if (tab === 'users') void loadUsers();
@@ -454,12 +482,21 @@ export function AdminDashboard({
       ? Math.round(((annualBaseline - parsedYearlyCents) / annualBaseline) * 100)
       : 0;
 
-  const navItems: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
+  const navItems: Array<{
+    id: AdminTab;
+    label: string;
+    icon: typeof LayoutDashboard;
+    badge?: number;
+  }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'stories', label: 'Stories', icon: BookOpen },
     { id: 'users', label: 'Users', icon: Users },
+    { id: 'moderation', label: 'Moderation', icon: Flag, badge: openReportsCount },
     { id: 'pricing', label: 'Pricing', icon: Tag },
+    { id: 'promos', label: 'Promos', icon: Ticket },
     { id: 'payments', label: 'Payments', icon: CreditCard },
+    { id: 'settings', label: 'Settings', icon: Settings },
+    { id: 'logs', label: 'Logs', icon: ScrollText },
   ];
 
   const renderPagination = (
@@ -584,14 +621,28 @@ export function AdminDashboard({
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`inline-flex items-center gap-2.5 rounded-md px-3 py-2 text-left text-sm font-medium transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center justify-between gap-2.5 rounded-md px-3 py-2 text-left text-sm font-medium transition-colors whitespace-nowrap ${
                     active
                       ? 'bg-teal-800 text-white dark:bg-teal-600 dark:text-white'
                       : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
                   }`}
                 >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {item.label}
+                  <span className="inline-flex items-center gap-2.5">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {item.label}
+                  </span>
+                  {item.badge !== undefined && item.badge > 0 && (
+                    <span
+                      data-testid={`admin-nav-badge-${item.id}`}
+                      className={`inline-flex min-w-[1.25rem] items-center justify-center rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                        active
+                          ? 'bg-white/20 text-white'
+                          : 'bg-amber-500/20 text-amber-800 dark:bg-amber-400/20 dark:text-amber-300'
+                      }`}
+                    >
+                      {item.badge > 99 ? '99+' : item.badge}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1197,9 +1248,9 @@ export function AdminDashboard({
                                     }}
                                     className="rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] text-slate-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                                   >
-                                    <option value="">Plan…</option>
-                                    <option value="grant_monthly">Grant Monthly</option>
-                                    <option value="grant_yearly">Grant Yearly</option>
+                                    <option value="">Gift / Plan…</option>
+                                    <option value="grant_monthly">Gift 1 Month Premium</option>
+                                    <option value="grant_yearly">Gift 1 Year Premium</option>
                                     {u.hasActivePremium && (
                                       <option value="revoke">Revoke Premium</option>
                                     )}
@@ -1495,6 +1546,45 @@ export function AdminDashboard({
                 </>
               )}
             </div>
+          )}
+
+          {/* MODERATION */}
+          {tab === 'moderation' && (
+            <AdminModerationTab
+              onOpenStory={onOpenStory}
+              onOpenCountChange={setOpenReportsCount}
+              onStoriesChanged={onStoriesChanged}
+              onToast={onToast}
+              onError={setBannerError}
+              refreshToken={refreshToken}
+            />
+          )}
+
+          {/* PROMOS */}
+          {tab === 'promos' && (
+            <AdminPromosTab
+              onToast={onToast}
+              onError={setBannerError}
+              refreshToken={refreshToken}
+            />
+          )}
+
+          {/* SETTINGS */}
+          {tab === 'settings' && (
+            <AdminSettingsTab
+              onConfigUpdated={(cfg) => onSiteConfigUpdated?.(cfg)}
+              onToast={onToast}
+              onError={setBannerError}
+              refreshToken={refreshToken}
+            />
+          )}
+
+          {/* LOGS */}
+          {tab === 'logs' && (
+            <AdminLogsTab
+              onError={setBannerError}
+              refreshToken={refreshToken}
+            />
           )}
         </section>
       </div>

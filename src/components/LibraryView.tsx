@@ -40,6 +40,8 @@ interface LibraryViewProps {
   onCreateNew: () => void;
   onDeleteStory: (storyId: string, title: string) => void;
   onSetStoryStatus?: (storyId: string, title: string, nextStatus: StoryStatus) => void;
+  featuredCount?: number;
+  rotationSeconds?: number;
 }
 
 type SortOption = 'newest' | 'unread' | 'views' | 'likes' | 'longest' | 'title';
@@ -74,7 +76,11 @@ export function LibraryView({
   onCreateNew,
   onDeleteStory,
   onSetStoryStatus,
+  featuredCount = 5,
+  rotationSeconds = 12,
 }: LibraryViewProps) {
+  const safeFeaturedCount = Math.max(1, Math.min(12, Math.floor(featuredCount || 5)));
+  const safeRotationMs = Math.max(3, Math.min(60, Number(rotationSeconds || 12))) * 1000;
   const [featuredId, setFeaturedId] = useState<string | null>(null);
   const [heroPaused, setHeroPaused] = useState(false);
   const [featuredOrder, setFeaturedOrder] = useState<string[]>([]);
@@ -86,7 +92,7 @@ export function LibraryView({
     return withCover.length > 0 ? withCover : source;
   }, [stories]);
 
-  // Pick a random sample of up to 5 stories stably per session load
+  // Pick a random sample of up to safeFeaturedCount stories stably per session load
   useEffect(() => {
     if (candidatePool.length === 0) {
       setFeaturedOrder([]);
@@ -95,7 +101,10 @@ export function LibraryView({
     }
     setFeaturedOrder((prev) => {
       const validExisting = prev.filter((id) => candidatePool.some((s) => s.id === id));
-      if (validExisting.length > 0 && validExisting.length === Math.min(5, candidatePool.length)) {
+      if (
+        validExisting.length > 0 &&
+        validExisting.length === Math.min(safeFeaturedCount, candidatePool.length)
+      ) {
         return validExisting;
       }
       const shuffled = [...candidatePool];
@@ -103,15 +112,15 @@ export function LibraryView({
         const j = Math.floor(Math.random() * (i + 1));
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
       }
-      return shuffled.slice(0, 5).map((s) => s.id);
+      return shuffled.slice(0, safeFeaturedCount).map((s) => s.id);
     });
-  }, [candidatePool]);
+  }, [candidatePool, safeFeaturedCount]);
 
   const featuredPool = useMemo(() => {
     const byId = new Map(candidatePool.map((s) => [s.id, s]));
     const picked = featuredOrder.map((id) => byId.get(id)).filter((s): s is Story => Boolean(s));
-    return picked.length > 0 ? picked : candidatePool.slice(0, 5);
-  }, [candidatePool, featuredOrder]);
+    return picked.length > 0 ? picked : candidatePool.slice(0, safeFeaturedCount);
+  }, [candidatePool, featuredOrder, safeFeaturedCount]);
 
   useEffect(() => {
     if (featuredPool.length === 0) {
@@ -123,7 +132,7 @@ export function LibraryView({
     );
   }, [featuredPool]);
 
-  // Calm automatic rotation every 12 seconds (pauses on hover/focus)
+  // Calm automatic rotation driven by site settings (pauses on hover/focus)
   useEffect(() => {
     if (featuredPool.length <= 1 || heroPaused) return;
     const timer = window.setInterval(() => {
@@ -132,9 +141,9 @@ export function LibraryView({
         const nextIdx = currentIdx >= 0 ? (currentIdx + 1) % featuredPool.length : 0;
         return featuredPool[nextIdx].id;
       });
-    }, 12000);
+    }, safeRotationMs);
     return () => window.clearInterval(timer);
-  }, [featuredPool, heroPaused]);
+  }, [featuredPool, heroPaused, safeRotationMs]);
 
   const featuredStory = useMemo(
     () => featuredPool.find((s) => s.id === featuredId) ?? featuredPool[0] ?? null,

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, ArrowUp, Check, Crown, Lock } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ArrowUp, Check, Crown, Flag, Lock } from 'lucide-react';
 import { formatPrice } from '../types';
 import type { AccessTier, BillingPlans, Chapter, ReactionType } from '../types';
 import type { ReaderPreferences } from '../hooks/useReadAloud';
@@ -26,6 +26,8 @@ interface ReaderViewProps {
   onRestoreApplied: () => void;
   onRequestSignIn: (reason?: string) => void;
   onRequestSubscribe?: (initialPlan?: 'monthly' | 'yearly') => void;
+  enableReports?: boolean;
+  onReportIssue?: () => void;
 }
 
 const MEASURE_CLASSES: Record<ReaderPreferences['measure'], string> = {
@@ -69,6 +71,8 @@ export function ReaderView({
   onRestoreApplied,
   onRequestSignIn,
   onRequestSubscribe,
+  enableReports = true,
+  onReportIssue,
 }: ReaderViewProps) {
   const scrollRef = useRef<HTMLElement | null>(null);
   const [rulerY, setRulerY] = useState<number | null>(null);
@@ -374,19 +378,36 @@ export function ReaderView({
               <span />
             )}
 
-            <button
-              type="button"
-              onClick={scrollToTop}
-              aria-label="Scroll to top of chapter"
-              className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors ${
-                isInk
-                  ? 'text-[#A8A295] hover:bg-[#2A2A24] hover:text-[#F4EFE6]'
-                  : 'text-slate-500 hover:bg-slate-200/60 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
-              }`}
-            >
-              <ArrowUp className="h-3.5 w-3.5" />
-              Top
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={scrollToTop}
+                aria-label="Scroll to top of chapter"
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors ${
+                  isInk
+                    ? 'text-[#A8A295] hover:bg-[#2A2A24] hover:text-[#F4EFE6]'
+                    : 'text-slate-500 hover:bg-slate-200/60 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+                Top
+              </button>
+              {!chapter.isLocked && enableReports && onReportIssue && (
+                <button
+                  type="button"
+                  onClick={onReportIssue}
+                  aria-label="Report an issue with this chapter"
+                  className={`inline-flex shrink-0 items-center gap-1 rounded-md px-2.5 py-1.5 font-medium transition-colors ${
+                    isInk
+                      ? 'text-[#A8A295] hover:bg-[#2A2A24] hover:text-[#F4EFE6]'
+                      : 'text-slate-500 hover:bg-rose-50 hover:text-rose-700 dark:text-slate-400 dark:hover:bg-rose-950/40 dark:hover:text-rose-300'
+                  }`}
+                >
+                  <Flag className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Report</span>
+                </button>
+              )}
+            </div>
 
             {nextChapter ? (
               <button

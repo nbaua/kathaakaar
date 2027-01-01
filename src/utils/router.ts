@@ -14,6 +14,10 @@ const ADMIN_TABS = new Set<AdminTab>([
   'users',
   'pricing',
   'payments',
+  'moderation',
+  'settings',
+  'logs',
+  'promos',
 ]);
 
 const AUTHOR_TABS = new Set<AuthorTab>(['dashboard', 'stories']);

@@ -78,6 +78,17 @@ import {
   updateStory,
   updateUserProfile,
   listAuditLogs,
+  createContentReport,
+  getOpenReportsCount,
+  listContentReports,
+  updateContentReport,
+  getSiteConfig,
+  updateSiteConfig,
+  listPromoCodes,
+  createPromoCode,
+  updatePromoCode,
+  deletePromoCode,
+  validatePromoCode,
   upsertUserReadingPosition,
   verifyEmailLoginCode,
 } from './server/db.ts';
@@ -803,6 +814,14 @@ async function startServer(): Promise<void> {
         });
         return;
       }
+      if (!existing && !getSiteConfig().allowReaderSignup) {
+        res.status(403).json({
+          error: 'New reader signups are currently paused by the administrator.',
+          code: 'SIGNUP_DISABLED',
+          retryable: false,
+        });
+        return;
+      }
       const { expiresAt } = createEmailLoginCode(parsed.email);
       recordAudit(req, {
         actor: null,
@@ -1415,10 +1434,16 @@ async function startServer(): Promise<void> {
   // Billing & Subscriptions (Stripe Test Mode Simulator + configurable admin pricing)
   const checkoutSchema = z.object({
     plan: z.enum(['monthly', 'yearly']),
-    cardholderName: z.string().trim().min(2).max(120),
-    cardNumber: z.string().trim().min(12).max(24),
-    cardExpiry: z.string().trim().min(4).max(7),
-    cardCvc: z.string().trim().min(3).max(4),
+    cardholderName: z.string().trim().max(120).optional().default(''),
+    cardNumber: z.string().trim().max(24).optional().default(''),
+    cardExpiry: z.string().trim().max(7).optional().default(''),
+    cardCvc: z.string().trim().max(4).optional().default(''),
+    promoCode: z.string().trim().max(40).optional(),
+  });
+
+  const validatePromoSchema = z.object({
+    code: z.string().trim().min(1).max(40),
+    plan: z.enum(['monthly', 'yearly']),
   });
 
   const updatePricingSchema = z.object({
@@ -1427,6 +1452,69 @@ async function startServer(): Promise<void> {
     currency: z.enum(['USD', 'INR', 'EUR', 'GBP']).optional(),
     billingEnabled: z.boolean().optional(),
   });
+
+  const createReportSchema = z.object({
+    storyId: z.string().trim().min(1).max(120),
+    chapterId: z.string().trim().max(120).optional().nullable(),
+    reason: z.enum(['spam', 'harassment', 'copyright', 'formatting', 'other']),
+    details: z.string().trim().max(1000).optional().default(''),
+  });
+
+  const updateReportSchema = z.object({
+    status: z.enum(['open', 'in_review', 'resolved', 'dismissed']).optional(),
+    adminNotes: z.string().trim().max(1000).optional(),
+    moderationAction: z
+      .enum(['none', 'unpublish_chapter', 'deactivate_story'])
+      .optional()
+      .default('none'),
+  });
+
+  const updateSiteConfigSchema = z.object({
+    siteName: z.string().trim().min(1).max(60).optional(),
+    tagline: z.string().trim().min(1).max(160).optional(),
+    announcementBanner: z
+      .object({
+        enabled: z.boolean(),
+        text: z.string().trim().max(280),
+        tone: z.enum(['info', 'warning', 'success']),
+      })
+      .optional(),
+    featuredCount: z.number().int().min(1).max(8).optional(),
+    rotationSeconds: z.number().int().min(5).max(30).optional(),
+    allowReaderSignup: z.boolean().optional(),
+    maintenanceMode: z.boolean().optional(),
+    maintenanceMessage: z.string().trim().max(320).optional(),
+    enableComments: z.boolean().optional(),
+    enableTranslation: z.boolean().optional(),
+    enableReports: z.boolean().optional(),
+    enableFollows: z.boolean().optional(),
+    enableAiTools: z.boolean().optional(),
+  });
+
+  const createPromoSchema = z.object({
+    code: z
+      .string()
+      .trim()
+      .min(3)
+      .max(32)
+      .regex(/^[A-Za-z0-9_-]+$/, 'Promo code can only contain letters, numbers, dashes, or underscores.'),
+    discountType: z.enum(['percent', 'fixed_cents', 'trial_days', 'gift_months']),
+    value: z.number().int().min(1).max(100_000),
+    maxUses: z.number().int().min(1).max(1_000_000).nullable().optional(),
+    expiresAt: z.string().trim().max(40).nullable().optional(),
+    active: z.boolean().optional(),
+    notes: z.string().trim().max(240).optional(),
+  });
+
+  const updatePromoSchema = z.object({
+    active: z.boolean().optional(),
+    maxUses: z.number().int().min(1).max(1_000_000).nullable().optional(),
+    expiresAt: z.string().trim().max(40).nullable().optional(),
+    notes: z.string().trim().max(240).optional(),
+  });
+
+  // Simple in-memory rate limiter for public report submissions (10 reports / 10 min per IP)
+  const reportRateMap = new Map<string, number[]>();
 
   const updateAdminUserSchema = z.object({
     isBlocked: z.boolean().optional(),
@@ -1490,6 +1578,33 @@ async function startServer(): Promise<void> {
     }
   });
 
+  app.post('/api/billing/validate-promo', (req, res) => {
+    const user = getAuthUserFromReq(req);
+    if (!user) {
+      res.status(401).json({
+        error: 'Sign in to apply a promo code.',
+        code: 'AUTH_REQUIRED',
+        retryable: false,
+      });
+      return;
+    }
+    try {
+      const parsed = validatePromoSchema.parse(req.body);
+      const checked = validatePromoCode(parsed.code, parsed.plan, user.id);
+      if (!checked.valid) {
+        res.status(400).json({
+          error: checked.error ?? 'Invalid promo code.',
+          code: 'INVALID_PROMO',
+          retryable: false,
+        });
+        return;
+      }
+      res.json({ promo: checked.result });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   app.post('/api/billing/checkout', (req, res) => {
     const user = getAuthUserFromReq(req);
     if (!user) {
@@ -1511,55 +1626,87 @@ async function startServer(): Promise<void> {
         return;
       }
       const parsed = checkoutSchema.parse(req.body);
-      const digits = parsed.cardNumber.replace(/\D/g, '');
-      if (digits.length < 13 || digits.length > 19) {
-        res.status(400).json({
-          error: 'Enter a valid card number.',
-          code: 'INVALID_CARD',
-          retryable: false,
-        });
-        return;
-      }
-      const expiryMatch = parsed.cardExpiry.replace(/\s+/g, '').match(/^(\d{2})\/?(\d{2}|\d{4})$/);
-      if (!expiryMatch) {
-        res.status(400).json({
-          error: 'Enter expiry as MM/YY.',
-          code: 'INVALID_EXPIRY',
-          retryable: false,
-        });
-        return;
-      }
-      const expMonth = Number(expiryMatch[1]);
-      const rawYear = Number(expiryMatch[2]);
-      const expYear = rawYear < 100 ? 2000 + rawYear : rawYear;
-      const now = new Date();
-      if (
-        expMonth < 1 ||
-        expMonth > 12 ||
-        expYear < now.getUTCFullYear() ||
-        (expYear === now.getUTCFullYear() && expMonth < now.getUTCMonth() + 1)
-      ) {
-        res.status(400).json({
-          error: 'Card expiry date is in the past.',
-          code: 'CARD_EXPIRED',
-          retryable: false,
-        });
-        return;
-      }
-      if (!/^\d{3,4}$/.test(parsed.cardCvc)) {
-        res.status(400).json({
-          error: 'Enter a valid 3 or 4 digit CVC.',
-          code: 'INVALID_CVC',
-          retryable: false,
-        });
-        return;
+
+      let promoIsFree = false;
+      let normalizedPromoCode: string | undefined;
+      if (parsed.promoCode && parsed.promoCode.trim()) {
+        const promoCheck = validatePromoCode(parsed.promoCode, parsed.plan, user.id);
+        if (!promoCheck.valid) {
+          res.status(400).json({
+            error: promoCheck.error ?? 'Invalid promo code.',
+            code: 'INVALID_PROMO',
+            retryable: false,
+          });
+          return;
+        }
+        normalizedPromoCode = promoCheck.result.code;
+        promoIsFree = promoCheck.result.finalAmountCents === 0;
       }
 
-      // Standard Stripe test-decline cards end in 0002 or match 4000000000000002
-      const isDeclinedTestCard =
-        digits === '4000000000000002' || digits.endsWith('0002');
-      const cardBrand = detectCardBrand(digits);
-      const cardLast4 = digits.slice(-4);
+      let digits = '';
+      let cardBrand = 'Promo';
+      let cardLast4 = '0000';
+      let isDeclinedTestCard = false;
+
+      if (!promoIsFree) {
+        if (!parsed.cardholderName || parsed.cardholderName.trim().length < 2) {
+          res.status(400).json({
+            error: 'Enter the cardholder name.',
+            code: 'INVALID_CARDHOLDER',
+            retryable: false,
+          });
+          return;
+        }
+        digits = parsed.cardNumber.replace(/\D/g, '');
+        if (digits.length < 13 || digits.length > 19) {
+          res.status(400).json({
+            error: 'Enter a valid card number.',
+            code: 'INVALID_CARD',
+            retryable: false,
+          });
+          return;
+        }
+        const expiryMatch = parsed.cardExpiry
+          .replace(/\s+/g, '')
+          .match(/^(\d{2})\/?(\d{2}|\d{4})$/);
+        if (!expiryMatch) {
+          res.status(400).json({
+            error: 'Enter expiry as MM/YY.',
+            code: 'INVALID_EXPIRY',
+            retryable: false,
+          });
+          return;
+        }
+        const expMonth = Number(expiryMatch[1]);
+        const rawYear = Number(expiryMatch[2]);
+        const expYear = rawYear < 100 ? 2000 + rawYear : rawYear;
+        const now = new Date();
+        if (
+          expMonth < 1 ||
+          expMonth > 12 ||
+          expYear < now.getUTCFullYear() ||
+          (expYear === now.getUTCFullYear() && expMonth < now.getUTCMonth() + 1)
+        ) {
+          res.status(400).json({
+            error: 'Card expiry date is in the past.',
+            code: 'CARD_EXPIRED',
+            retryable: false,
+          });
+          return;
+        }
+        if (!/^\d{3,4}$/.test(parsed.cardCvc)) {
+          res.status(400).json({
+            error: 'Enter a valid 3 or 4 digit CVC.',
+            code: 'INVALID_CVC',
+            retryable: false,
+          });
+          return;
+        }
+
+        isDeclinedTestCard = digits === '4000000000000002' || digits.endsWith('0002');
+        cardBrand = detectCardBrand(digits);
+        cardLast4 = digits.slice(-4);
+      }
 
       // Never store raw card number or CVV — only brand + last 4 digits
       const result = recordTestSubscriptionCheckout({
@@ -1569,6 +1716,7 @@ async function startServer(): Promise<void> {
         cardLast4,
         succeed: !isDeclinedTestCard,
         sessionExpiresAt: user.expiresAt,
+        promoCode: normalizedPromoCode,
       });
       if (!result) {
         res.status(404).json({ error: 'Account not found.', code: 'NOT_FOUND', retryable: false });
@@ -1585,9 +1733,27 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      if (result.appliedPromo) {
+        recordAudit(req, {
+          actor: user,
+          category: 'billing',
+          action: 'billing.promo_redeemed',
+          targetType: 'promo_code',
+          targetId: result.appliedPromo.code,
+          summary: `Redeemed promo "${result.appliedPromo.code}" on ${parsed.plan} plan`,
+          metadata: {
+            plan: parsed.plan,
+            discountCents: result.appliedPromo.discountCents,
+            finalAmountCents: result.appliedPromo.finalAmountCents,
+            bonusDays: result.appliedPromo.bonusDays,
+          },
+        });
+      }
+
       res.status(201).json({
         user: result.user,
         payment: result.payment,
+        appliedPromo: result.appliedPromo,
         plans,
       });
     } catch (err) {
@@ -1776,6 +1942,265 @@ async function startServer(): Promise<void> {
           pageSize: Number(req.query.pageSize ?? 20),
         })
       );
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Public site configuration & feature flags (safe public fields only)
+  app.get('/api/site-config', (_req, res) => {
+    try {
+      res.json({ config: getSiteConfig() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Reader content reporting endpoint (rate-limited for public callers)
+  app.post('/api/reports', (req, res) => {
+    try {
+      if (!getSiteConfig().enableReports) {
+        res.status(403).json({
+          error: 'Content reporting is currently disabled.',
+          code: 'REPORTS_DISABLED',
+          retryable: false,
+        });
+        return;
+      }
+      const ip = req.ip || req.socket.remoteAddress || 'unknown';
+      const now = Date.now();
+      const windowMs = 10 * 60 * 1000;
+      const recent = (reportRateMap.get(ip) ?? []).filter((ts) => now - ts < windowMs);
+      if (recent.length >= 10) {
+        res.status(429).json({
+          error: 'Too many reports submitted recently. Please try again later.',
+          code: 'RATE_LIMITED',
+          retryable: true,
+        });
+        return;
+      }
+      recent.push(now);
+      reportRateMap.set(ip, recent);
+
+      const parsed = createReportSchema.parse(req.body);
+      const story = getStoryDetail(parsed.storyId);
+      if (!story) {
+        res.status(404).json({ error: 'Story not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      const actor = getAuthUserFromReq(req);
+      const report = createContentReport({
+        storyId: parsed.storyId,
+        chapterId: parsed.chapterId ?? null,
+        reporterUserId: actor?.id ?? null,
+        reporterLabel:
+          actor?.displayName || actor?.username || actor?.email || 'Anonymous reader',
+        reason: parsed.reason,
+        details: parsed.details,
+      });
+      recordAudit(req, {
+        actor,
+        category: 'moderation',
+        action: 'report.created',
+        targetType: parsed.chapterId ? 'chapter' : 'story',
+        targetId: parsed.chapterId ?? parsed.storyId,
+        summary: `Reported "${story.title}" (${parsed.reason})`,
+        metadata: { reportId: report.id, reason: parsed.reason },
+      });
+      res.status(201).json({ report });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Admin Content Moderation Queue
+  app.get('/api/admin/reports', requireAdmin, (req, res) => {
+    try {
+      res.json(
+        listContentReports({
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          reason: typeof req.query.reason === 'string' ? req.query.reason : undefined,
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          page: Number(req.query.page ?? 1),
+          pageSize: Number(req.query.pageSize ?? 15),
+        })
+      );
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.get('/api/admin/reports/open-count', requireAdmin, (_req, res) => {
+    try {
+      res.json({ openCount: getOpenReportsCount() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/admin/reports/:id', requireAdmin, (req, res) => {
+    try {
+      const actor = getAuthUserFromReq(req)!;
+      const parsed = updateReportSchema.parse(req.body);
+      const result = updateContentReport(req.params.id, {
+        status: parsed.status,
+        adminNotes: parsed.adminNotes,
+        resolvedBy: actor.displayName || actor.username || actor.email || actor.id,
+        moderationAction: parsed.moderationAction,
+      });
+      if (!result) {
+        res.status(404).json({ error: 'Report not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      recordAudit(req, {
+        actor,
+        category: 'moderation',
+        action:
+          result.actionApplied !== 'none'
+            ? `moderation.${result.actionApplied}`
+            : 'moderation.report_updated',
+        targetType: 'report',
+        targetId: result.report.id,
+        summary: `Updated report for "${result.report.storyTitle || result.report.storyId}" → ${result.report.status}${result.actionApplied !== 'none' ? ` (${result.actionApplied})` : ''}`,
+        metadata: {
+          status: result.report.status,
+          moderationAction: result.actionApplied,
+          storyId: result.report.storyId,
+          chapterId: result.report.chapterId,
+        },
+      });
+      res.json({
+        report: result.report,
+        actionApplied: result.actionApplied,
+        openCount: getOpenReportsCount(),
+      });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Admin Site-Wide Settings & Feature Flags
+  app.get('/api/admin/settings', requireAdmin, (_req, res) => {
+    try {
+      res.json({ config: getSiteConfig() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/admin/settings', requireAdmin, (req, res) => {
+    try {
+      const actor = getAuthUserFromReq(req)!;
+      const parsed = updateSiteConfigSchema.parse(req.body);
+      const config = updateSiteConfig(
+        parsed,
+        actor.displayName || actor.username || actor.email || actor.id
+      );
+      recordAudit(req, {
+        actor,
+        category: 'settings',
+        action: 'admin.settings_updated',
+        targetType: 'site_settings',
+        targetId: 'site_config',
+        summary: 'Updated site-wide configuration & feature flags',
+        metadata: parsed as Record<string, unknown>,
+      });
+      res.json({ config });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  // Admin Promo Codes & Gifts
+  app.get('/api/admin/promos', requireAdmin, (_req, res) => {
+    try {
+      res.json({ promos: listPromoCodes() });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.post('/api/admin/promos', requireAdmin, (req, res) => {
+    try {
+      const actor = getAuthUserFromReq(req)!;
+      const parsed = createPromoSchema.parse(req.body);
+      if (parsed.discountType === 'percent' && parsed.value > 100) {
+        res.status(400).json({
+          error: 'Percentage discount cannot exceed 100%.',
+          code: 'INVALID_PROMO_VALUE',
+          retryable: false,
+        });
+        return;
+      }
+      const promo = createPromoCode({
+        ...parsed,
+        createdBy: actor.displayName || actor.username || actor.email || actor.id,
+      });
+      recordAudit(req, {
+        actor,
+        category: 'billing',
+        action: 'admin.promo_created',
+        targetType: 'promo_code',
+        targetId: promo.id,
+        summary: `Created promo code "${promo.code}" (${promo.discountType}: ${promo.value})`,
+        metadata: { code: promo.code, discountType: promo.discountType, value: promo.value },
+      });
+      res.status(201).json({ promo });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('UNIQUE constraint failed')) {
+        res.status(409).json({
+          error: 'A promo code with that name already exists.',
+          code: 'DUPLICATE_PROMO',
+          retryable: false,
+        });
+        return;
+      }
+      handleRouteError(res, err);
+    }
+  });
+
+  app.patch('/api/admin/promos/:id', requireAdmin, (req, res) => {
+    try {
+      const actor = getAuthUserFromReq(req)!;
+      const parsed = updatePromoSchema.parse(req.body);
+      const promo = updatePromoCode(req.params.id, parsed);
+      if (!promo) {
+        res.status(404).json({ error: 'Promo code not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      recordAudit(req, {
+        actor,
+        category: 'billing',
+        action: 'admin.promo_updated',
+        targetType: 'promo_code',
+        targetId: promo.id,
+        summary: `Updated promo code "${promo.code}" (${promo.active ? 'active' : 'paused'})`,
+        metadata: parsed as Record<string, unknown>,
+      });
+      res.json({ promo });
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
+  app.delete('/api/admin/promos/:id', requireAdmin, (req, res) => {
+    try {
+      const actor = getAuthUserFromReq(req)!;
+      const deleted = deletePromoCode(req.params.id);
+      if (!deleted) {
+        res.status(404).json({ error: 'Promo code not found.', code: 'NOT_FOUND', retryable: false });
+        return;
+      }
+      recordAudit(req, {
+        actor,
+        category: 'billing',
+        action: 'admin.promo_deleted',
+        targetType: 'promo_code',
+        targetId: req.params.id,
+        summary: `Deleted promo code "${req.params.id}"`,
+      });
+      res.json({ deleted: true });
     } catch (err) {
       handleRouteError(res, err);
     }

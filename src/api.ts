@@ -13,6 +13,7 @@ import type {
   Chapter,
   ChapterKind,
   ChapterRevision,
+  ContentReportRecord,
   ContinueDestination,
   CoverCrop,
   CoverOption,
@@ -24,9 +25,15 @@ import type {
   OutlineItem,
   PaginatedResult,
   ParagraphToolMode,
+  PromoCodeRecord,
+  PromoDiscountType,
+  PromoValidationResult,
   ReactionType,
   ReadingProgress,
+  ReportReason,
+  ReportStatus,
   SavedPrompt,
+  SiteConfig,
   Story,
   StoryDetail,
   StoryLength,
@@ -676,20 +683,29 @@ export const api = {
   getCancellationPreview: () =>
     request<{ quote: CancellationQuote | null }>('/api/billing/cancel-preview'),
 
+  validatePromoCode: (code: string, plan: SubscriptionPlan) =>
+    request<{ promo: PromoValidationResult }>('/api/billing/validate-promo', {
+      method: 'POST',
+      body: JSON.stringify({ code, plan }),
+    }),
+
   checkoutSubscription: (payload: {
     plan: SubscriptionPlan;
-    cardholderName: string;
-    cardNumber: string;
-    cardExpiry: string;
-    cardCvc: string;
+    cardholderName?: string;
+    cardNumber?: string;
+    cardExpiry?: string;
+    cardCvc?: string;
+    promoCode?: string;
   }) =>
-    request<{ user: AuthUser; payment: SubscriptionPayment; plans: BillingPlans }>(
-      '/api/billing/checkout',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
+    request<{
+      user: AuthUser;
+      payment: SubscriptionPayment;
+      appliedPromo?: PromoValidationResult | null;
+      plans: BillingPlans;
+    }>('/api/billing/checkout', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   cancelSubscription: () =>
     request<{
@@ -787,4 +803,101 @@ export const api = {
     qs.set('pageSize', String(params.pageSize ?? 20));
     return request<PaginatedResult<AuditLogRecord>>(`/api/admin/logs?${qs.toString()}`);
   },
+
+  // Public Site Config & Content Reporting
+  getSiteConfig: () => request<{ config: SiteConfig }>('/api/site-config'),
+
+  submitContentReport: (payload: {
+    storyId: string;
+    chapterId?: string | null;
+    reason: ReportReason;
+    details?: string;
+  }) =>
+    request<{ report: ContentReportRecord }>('/api/reports', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Admin Moderation Queue
+  getAdminReports: (params: {
+    status?: ReportStatus | '';
+    reason?: ReportReason | '';
+    search?: string;
+    page?: number;
+    pageSize?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.reason) qs.set('reason', params.reason);
+    if (params.search) qs.set('search', params.search);
+    qs.set('page', String(params.page ?? 1));
+    qs.set('pageSize', String(params.pageSize ?? 15));
+    return request<PaginatedResult<ContentReportRecord> & { openCount: number }>(
+      `/api/admin/reports?${qs.toString()}`
+    );
+  },
+
+  getAdminOpenReportsCount: () =>
+    request<{ openCount: number }>('/api/admin/reports/open-count'),
+
+  updateAdminReport: (
+    reportId: string,
+    payload: {
+      status?: ReportStatus;
+      adminNotes?: string;
+      moderationAction?: 'none' | 'unpublish_chapter' | 'deactivate_story';
+    }
+  ) =>
+    request<{ report: ContentReportRecord; actionApplied: string; openCount: number }>(
+      `/api/admin/reports/${encodeURIComponent(reportId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  // Admin Site Settings
+  getAdminSettings: () => request<{ config: SiteConfig }>('/api/admin/settings'),
+
+  updateAdminSettings: (payload: Partial<SiteConfig>) =>
+    request<{ config: SiteConfig }>('/api/admin/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  // Admin Promo Codes
+  getAdminPromos: () => request<{ promos: PromoCodeRecord[] }>('/api/admin/promos'),
+
+  createAdminPromo: (payload: {
+    code: string;
+    discountType: PromoDiscountType;
+    value: number;
+    maxUses?: number | null;
+    expiresAt?: string | null;
+    active?: boolean;
+    notes?: string;
+  }) =>
+    request<{ promo: PromoCodeRecord }>('/api/admin/promos', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateAdminPromo: (
+    promoId: string,
+    payload: {
+      active?: boolean;
+      maxUses?: number | null;
+      expiresAt?: string | null;
+      notes?: string;
+    }
+  ) =>
+    request<{ promo: PromoCodeRecord }>(`/api/admin/promos/${encodeURIComponent(promoId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAdminPromo: (promoId: string) =>
+    request<{ deleted: boolean }>(`/api/admin/promos/${encodeURIComponent(promoId)}`, {
+      method: 'DELETE',
+    }),
 };

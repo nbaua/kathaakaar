@@ -550,7 +550,16 @@ export function countWords(text: string): number {
   return cleaned.split(/\s+/).filter(Boolean).length;
 }
 
-export type AdminTab = 'overview' | 'stories' | 'users' | 'pricing' | 'payments';
+export type AdminTab =
+  | 'overview'
+  | 'stories'
+  | 'users'
+  | 'pricing'
+  | 'payments'
+  | 'moderation'
+  | 'settings'
+  | 'logs'
+  | 'promos';
 export type AuthorTab = 'dashboard' | 'stories';
 
 export type AuditLogCategory =
@@ -575,4 +584,97 @@ export interface AuditLogRecord {
   metadata: Record<string, unknown> | null;
   ipAddress: string | null;
   createdAt: string;
+}
+
+export type ReportReason = 'spam' | 'harassment' | 'copyright' | 'formatting' | 'other';
+export type ReportStatus = 'open' | 'in_review' | 'resolved' | 'dismissed';
+
+export interface ContentReportRecord {
+  id: string;
+  storyId: string;
+  storyTitle: string | null;
+  chapterId: string | null;
+  chapterTitle: string | null;
+  reporterUserId: string | null;
+  reporterLabel: string | null;
+  reason: ReportReason;
+  details: string;
+  status: ReportStatus;
+  adminNotes: string;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AnnouncementTone = 'info' | 'warning' | 'success';
+
+export interface SiteConfig {
+  siteName: string;
+  tagline: string;
+  announcementBanner: {
+    enabled: boolean;
+    text: string;
+    tone: AnnouncementTone;
+  };
+  featuredCount: number;
+  rotationSeconds: number;
+  allowReaderSignup: boolean;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  enableComments: boolean;
+  enableTranslation: boolean;
+  enableReports: boolean;
+  enableFollows: boolean;
+  enableAiTools: boolean;
+  updatedAt?: string;
+}
+
+export const DEFAULT_SITE_CONFIG: SiteConfig = {
+  siteName: 'KathaaKaar',
+  tagline: 'Read full novels, with twists, and living chapters.',
+  announcementBanner: {
+    enabled: false,
+    text: '',
+    tone: 'info',
+  },
+  featuredCount: 5,
+  rotationSeconds: 12,
+  allowReaderSignup: true,
+  maintenanceMode: false,
+  maintenanceMessage: 'KathaaKaar is undergoing brief scheduled maintenance. Please check back shortly.',
+  enableComments: true,
+  enableTranslation: true,
+  enableReports: true,
+  enableFollows: true,
+  enableAiTools: true,
+};
+
+export type PromoDiscountType = 'percent' | 'fixed_cents' | 'trial_days' | 'gift_months';
+
+export interface PromoCodeRecord {
+  id: string;
+  code: string;
+  discountType: PromoDiscountType;
+  value: number;
+  maxUses: number | null;
+  usedCount: number;
+  expiresAt: string | null;
+  active: boolean;
+  notes: string;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PromoValidationResult {
+  valid: boolean;
+  code: string;
+  discountType: PromoDiscountType;
+  value: number;
+  originalAmountCents: number;
+  discountCents: number;
+  finalAmountCents: number;
+  bonusDays: number;
+  summary: string;
 }

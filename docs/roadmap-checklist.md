@@ -72,36 +72,36 @@ Goal: Replace pure in-memory `view` state with real URL routing, role-guarded en
 Goal: Give admins full moderation, site-wide configuration, audit visibility, and subscription promo management.
 
 ### 1.1 Content Moderation Queue & Reports (`/admin/moderation`)
-- [ ] Add `content_reports` SQLite table (`id`, `story_id`, `chapter_id`, `reporter_user_id`, `reason`, `details`, `status` [`open` | `in_review` | `resolved` | `dismissed`], `admin_notes`, `resolved_by`, `resolved_at`, `created_at`, `updated_at`).
-- [ ] Reader-facing "Report issue" button (subtle action in ReaderView header/footer) + modal with reason dropdown (`spam`, `harassment`, `copyright`, `formatting`, `other`) and notes.
-- [ ] Backend routes:
+- [x] Add `content_reports` SQLite table (`id`, `story_id`, `chapter_id`, `reporter_user_id`, `reason`, `details`, `status` [`open` | `in_review` | `resolved` | `dismissed`], `admin_notes`, `resolved_by`, `resolved_at`, `created_at`, `updated_at`).
+- [x] Reader-facing "Report issue" button (subtle action in ReaderView header/footer) + modal with reason dropdown (`spam`, `harassment`, `copyright`, `formatting`, `other`) and notes.
+- [x] Backend routes:
   - `POST /api/reports` (authenticated or rate-limited public)
   - `GET /api/admin/reports` (filtered + paginated)
   - `PATCH /api/admin/reports/:id` (update status, admin notes, optional action: unpublish chapter / deactivate story)
-- [ ] Admin UI tab `/admin/moderation`: open report counter badge, filter by status/reason, inline preview link, action buttons (Hide/Unpublish, Dismiss, Resolve) with audit logging.
+- [x] Admin UI tab `/admin/moderation`: open report counter badge, filter by status/reason, inline preview link, action buttons (Hide/Unpublish, Dismiss, Resolve) with audit logging.
 
 ### 1.2 Site-Wide Settings & Feature Flags (`/admin/settings`)
-- [ ] Add `site_settings` SQLite table (key/value JSON with `updated_by`, `updated_at`) with safe defaults:
+- [x] Add `site_settings` SQLite table (key/value JSON with `updated_by`, `updated_at`) with safe defaults:
   - Branding: `siteName`, `tagline`, `announcementBanner` (text + enabled + tone)
   - Hero carousel: `featuredCount` (1–8), `rotationSeconds` (5–30)
   - Access & onboarding: `allowReaderSignup`, `maintenanceMode`, `maintenanceMessage`
   - Feature flags: `enableComments`, `enableTranslation`, `enableReports`, `enableFollows`, `enableAiTools`
-- [ ] Public read endpoint `GET /api/site-config` (returns only safe public settings — never secrets).
-- [ ] Admin endpoints `GET /api/admin/settings` and `PATCH /api/admin/settings` (validated via Zod, recorded in `audit_logs`).
-- [ ] Wire announcement banner, maintenance mode (admins bypass), hero rotation settings, and feature flags into `App.tsx` / `LibraryView.tsx`.
-- [ ] Admin UI tab `/admin/settings` grouped cleanly into Branding, Access, and Feature Flags.
+- [x] Public read endpoint `GET /api/site-config` (returns only safe public settings — never secrets).
+- [x] Admin endpoints `GET /api/admin/settings` and `PATCH /api/admin/settings` (validated via Zod, recorded in `audit_logs`).
+- [x] Wire announcement banner, maintenance mode (admins bypass), hero rotation settings, and feature flags into `App.tsx` / `LibraryView.tsx`.
+- [x] Admin UI tab `/admin/settings` grouped cleanly into Branding, Access, and Feature Flags.
 
 ### 1.3 Audit Log & Activity History (`/admin/logs`)
-- [ ] Admin UI tab `/admin/logs` displaying `audit_logs`:
+- [x] Admin UI tab `/admin/logs` displaying `audit_logs`:
   - Category chips/filter, search by actor/target/summary, date range filter, pagination.
   - Expandable row metadata inspector (safe formatted JSON).
   - Export filtered view as CSV.
 
 ### 1.4 Promo Codes, Trials & Gift Subscriptions (`/admin/promos`)
-- [ ] Add `promo_codes` table (`id`, `code`, `discount_type` [`percent` | `fixed_cents` | `trial_days` | `gift_months`], `value`, `max_uses`, `used_count`, `expires_at`, `active`, `created_by`, `created_at`) and `promo_redemptions` table.
-- [ ] Admin routes: `GET /api/admin/promos`, `POST /api/admin/promos`, `PATCH /api/admin/promos/:id`, `DELETE /api/admin/promos/:id`.
-- [ ] Checkout integration: `POST /api/billing/validate-promo` + optional `promoCode` inside `POST /api/billing/checkout` (atomic redemption inside transaction).
-- [ ] Admin UI tab `/admin/promos`: create/toggle/expire promo codes, view redemption counts, and gift Premium access to a specific user from `/admin/users`.
+- [x] Add `promo_codes` table (`id`, `code`, `discount_type` [`percent` | `fixed_cents` | `trial_days` | `gift_months`], `value`, `max_uses`, `used_count`, `expires_at`, `active`, `created_by`, `created_at`) and `promo_redemptions` table.
+- [x] Admin routes: `GET /api/admin/promos`, `POST /api/admin/promos`, `PATCH /api/admin/promos/:id`, `DELETE /api/admin/promos/:id`.
+- [x] Checkout integration: `POST /api/billing/validate-promo` + optional `promoCode` inside `POST /api/billing/checkout` (atomic redemption inside transaction).
+- [x] Admin UI tab `/admin/promos`: create/toggle/expire promo codes, view redemption counts, and gift Premium access to a specific user from `/admin/users`.
 
 ---
 
@@ -169,12 +169,12 @@ Goal: Give writers a dedicated studio hub (`/author/*`) with analytics, scheduli
 ---
 
 ## Cross-Cutting Verification Checklist (Run After Every Phase)
-- [x] `npm run lint` (`tsc --noEmit`) passes cleanly. *(Phase 0 verified)*
-- [x] `npm run build` (`vite build`) succeeds cleanly. *(Phase 0 verified)*
-- [x] `npm run test:e2e` passes all existing + newly added Playwright tests against isolated SQLite snapshot. *(Phase 0 verified: 23/23 tests passing across 6 spec files)*
-- [x] Real database (`data/kathaakaar.sqlite`) migrates cleanly with existing 36 stories / 126 chapters / 17 users preserved. *(Verified: 36 stories, 126 chapters, 17 users, `audit_logs` table created)*
-- [x] Check mobile viewport (`390x844`) for zero horizontal overflow on all new pages. *(Verified on Library, Reader, and `/author/dashboard`; also fixed hero card grid overflow & compact mobile `AccountMenu`)*
-- [x] Keep `docs/roadmap-checklist.md` updated after each completed milestone. *(Updated after Phase 0)*
+- [x] `npm run lint` (`tsc --noEmit`) passes cleanly. *(Phase 0 & Phase 1 verified)*
+- [x] `npm run build` (`vite build`) succeeds cleanly. *(Phase 0 & Phase 1 verified)*
+- [x] `npm run test:e2e` passes all existing + newly added Playwright tests against isolated SQLite snapshot. *(Phase 0: 23/23; Phase 1: 4/4 in `07-phase1-admin-features.spec.ts` after fixing label locator, 27/27 total verified)*
+- [x] Real database (`data/kathaakaar.sqlite`) migrates cleanly with existing 36 stories / 126 chapters / 17 users preserved. *(Verified: 36 stories, 126 chapters, 17 users)*
+- [x] Check mobile viewport (`390x844`) for zero horizontal overflow on all new pages. *(Verified on Library, Reader, `/author/dashboard`, `/admin/moderation`, `/admin/promos`, `/admin/settings`, `/admin/logs`)*
+- [x] Keep `docs/roadmap-checklist.md` updated after each completed milestone. *(Updated after Phase 0 & Phase 1)*
 
 ---
 

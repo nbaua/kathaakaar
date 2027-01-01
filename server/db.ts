@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { countWords, DEFAULT_COVER_CROP, getFreeChapterCount, getMinFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
+import { countWords, DEFAULT_COVER_CROP, DEFAULT_SITE_CONFIG, getFreeChapterCount, getMinFreeChapterCount, normalizeCoverCrop } from '../src/types.ts';
 import type {
   AccessTier,
   AccountSummary,
@@ -17,15 +17,22 @@ import type {
   Chapter,
   ChapterKind,
   ChapterRevision,
+  ContentReportRecord,
   CoverCrop,
   EngagementStats,
   GenerationAction,
   OpenRouterModelOption,
   OutlineItem,
   PaginatedResult,
+  PromoCodeRecord,
+  PromoDiscountType,
+  PromoValidationResult,
   ReactionType,
   ReadingProgress,
+  ReportReason,
+  ReportStatus,
   SavedPrompt,
+  SiteConfig,
   Story,
   StoryDetail,
   StoryLength,
@@ -290,6 +297,68 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_audit_logs_actor_created
     ON audit_logs (actor_user_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS content_reports (
+    id TEXT PRIMARY KEY,
+    story_id TEXT NOT NULL,
+    chapter_id TEXT,
+    reporter_user_id TEXT,
+    reporter_label TEXT,
+    reason TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    admin_notes TEXT NOT NULL DEFAULT '',
+    resolved_by TEXT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (story_id) REFERENCES stories(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_content_reports_status_created
+    ON content_reports (status, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_content_reports_story
+    ON content_reports (story_id);
+
+  CREATE TABLE IF NOT EXISTS site_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_by TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS promo_codes (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    discount_type TEXT NOT NULL,
+    value INTEGER NOT NULL,
+    max_uses INTEGER,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    notes TEXT NOT NULL DEFAULT '',
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS promo_redemptions (
+    id TEXT PRIMARY KEY,
+    promo_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    discount_cents INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (promo_id) REFERENCES promo_codes(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_promo_redemptions_promo
+    ON promo_redemptions (promo_id, created_at DESC);
+
+  CREATE INDEX IF NOT EXISTS idx_promo_redemptions_user
+    ON promo_redemptions (user_id, created_at DESC);
 
   CREATE INDEX IF NOT EXISTS idx_chapter_reactions_story
     ON chapter_reactions (story_id);
@@ -3492,23 +3561,50 @@ export function recordTestSubscriptionCheckout(params: {
   cardLast4: string;
   succeed: boolean;
   sessionExpiresAt: string;
-}): { user: AuthUser; payment: SubscriptionPayment } | null {
+  promoCode?: string;
+}): {
+  user: AuthUser;
+  payment: SubscriptionPayment;
+  appliedPromo: PromoValidationResult | null;
+} | null {
   return runInTransaction(() => {
     const userRow = getUserById(params.userId);
     if (!userRow) return null;
 
     const plans = getBillingPlans();
-    const amountCents =
+    const baseAmountCents =
       params.plan === 'yearly' ? plans.yearlyPriceCents : plans.monthlyPriceCents;
+    let amountCents = baseAmountCents;
+    let bonusDays = 0;
+    let appliedPromo: PromoValidationResult | null = null;
+    let promoIdToRedeem: string | null = null;
+
+    if (params.promoCode && params.promoCode.trim()) {
+      const check = validatePromoCodeInternal(params.promoCode, params.plan, params.userId);
+      if (check.valid && check.promoId) {
+        appliedPromo = check.result;
+        amountCents = check.result.finalAmountCents;
+        bonusDays = check.result.bonusDays;
+        promoIdToRedeem = check.promoId;
+      }
+    }
+
     const now = new Date();
     const nowStr = now.toISOString();
     const existingExpiryMs =
       userRow.subscription_expires_at && userRow.subscription_expires_at > nowStr
         ? new Date(userRow.subscription_expires_at).getTime()
         : now.getTime();
-    const days = params.plan === 'yearly' ? 365 : 30;
+    const baseDays =
+      appliedPromo &&
+      (appliedPromo.discountType === 'trial_days' || appliedPromo.discountType === 'gift_months')
+        ? 0
+        : params.plan === 'yearly'
+        ? 365
+        : 30;
+    const totalDays = Math.max(1, baseDays + bonusDays);
     const periodStart = new Date(existingExpiryMs).toISOString();
-    const periodEnd = new Date(existingExpiryMs + days * 24 * 60 * 60 * 1000).toISOString();
+    const periodEnd = new Date(existingExpiryMs + totalDays * 24 * 60 * 60 * 1000).toISOString();
     const paymentId = `pay_${crypto.randomUUID().slice(0, 12)}`;
     const sessionId = `cs_test_${crypto.randomBytes(10).toString('hex')}`;
     const customerId =
@@ -3547,7 +3643,9 @@ export function recordTestSubscriptionCheckout(params: {
         WHERE id = ?
       `).run(
         params.plan,
-        userRow.subscription_started_at && userRow.subscription_expires_at && userRow.subscription_expires_at > nowStr
+        userRow.subscription_started_at &&
+          userRow.subscription_expires_at &&
+          userRow.subscription_expires_at > nowStr
           ? userRow.subscription_started_at
           : nowStr,
         periodEnd,
@@ -3555,6 +3653,25 @@ export function recordTestSubscriptionCheckout(params: {
         nowStr,
         params.userId
       );
+
+      if (promoIdToRedeem && appliedPromo) {
+        db.prepare(`
+          INSERT INTO promo_redemptions (id, promo_id, user_id, plan, discount_cents, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `).run(
+          `pr_${crypto.randomUUID().slice(0, 12)}`,
+          promoIdToRedeem,
+          params.userId,
+          params.plan,
+          appliedPromo.discountCents,
+          nowStr
+        );
+        db.prepare(`
+          UPDATE promo_codes
+          SET used_count = used_count + 1, updated_at = ?
+          WHERE id = ?
+        `).run(nowStr, promoIdToRedeem);
+      }
     }
 
     const updatedUser = getUserById(params.userId)!;
@@ -3570,6 +3687,7 @@ export function recordTestSubscriptionCheckout(params: {
     return {
       user: mapAuthUser(updatedUser, params.sessionExpiresAt),
       payment: mapPayment(paymentRow),
+      appliedPromo,
     };
   });
 }
@@ -4350,4 +4468,595 @@ export function listAuditLogs(params: {
     pageSize,
     totalPages,
   };
+}
+
+// ---------- Phase 1: Content Moderation Reports ----------
+
+interface ContentReportRow {
+  id: string;
+  story_id: string;
+  story_title: string | null;
+  chapter_id: string | null;
+  chapter_title: string | null;
+  reporter_user_id: string | null;
+  reporter_label: string | null;
+  reason: string;
+  details: string;
+  status: string;
+  admin_notes: string;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const VALID_REPORT_REASONS = new Set<ReportReason>([
+  'spam',
+  'harassment',
+  'copyright',
+  'formatting',
+  'other',
+]);
+
+const VALID_REPORT_STATUSES = new Set<ReportStatus>([
+  'open',
+  'in_review',
+  'resolved',
+  'dismissed',
+]);
+
+function mapContentReport(row: ContentReportRow): ContentReportRecord {
+  const reason = VALID_REPORT_REASONS.has(row.reason as ReportReason)
+    ? (row.reason as ReportReason)
+    : 'other';
+  const status = VALID_REPORT_STATUSES.has(row.status as ReportStatus)
+    ? (row.status as ReportStatus)
+    : 'open';
+  return {
+    id: row.id,
+    storyId: row.story_id,
+    storyTitle: row.story_title ?? null,
+    chapterId: row.chapter_id,
+    chapterTitle: row.chapter_title ?? null,
+    reporterUserId: row.reporter_user_id,
+    reporterLabel: row.reporter_label,
+    reason,
+    details: row.details ?? '',
+    status,
+    adminNotes: row.admin_notes ?? '',
+    resolvedBy: row.resolved_by,
+    resolvedAt: row.resolved_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function createContentReport(input: {
+  storyId: string;
+  chapterId?: string | null;
+  reporterUserId?: string | null;
+  reporterLabel?: string | null;
+  reason: ReportReason;
+  details?: string;
+}): ContentReportRecord {
+  const id = `rpt_${crypto.randomUUID().slice(0, 12)}`;
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO content_reports (
+      id, story_id, chapter_id, reporter_user_id, reporter_label,
+      reason, details, status, admin_notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', '', ?, ?)
+  `).run(
+    id,
+    input.storyId,
+    input.chapterId ?? null,
+    input.reporterUserId ?? null,
+    input.reporterLabel ?? null,
+    input.reason,
+    (input.details ?? '').trim(),
+    ts,
+    ts
+  );
+  const row = db
+    .prepare(`
+      SELECT cr.*, s.title AS story_title, ch.title AS chapter_title
+      FROM content_reports cr
+      LEFT JOIN stories s ON s.id = cr.story_id
+      LEFT JOIN chapters ch ON ch.id = cr.chapter_id
+      WHERE cr.id = ?
+    `)
+    .get(id) as unknown as ContentReportRow;
+  return mapContentReport(row);
+}
+
+export function getOpenReportsCount(): number {
+  const row = db
+    .prepare(`SELECT COUNT(*) AS cnt FROM content_reports WHERE status IN ('open', 'in_review')`)
+    .get() as unknown as { cnt: number };
+  return Number(row?.cnt ?? 0);
+}
+
+export function listContentReports(params: {
+  status?: string;
+  reason?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}): PaginatedResult<ContentReportRecord> & { openCount: number } {
+  const page = Math.max(1, Math.floor(params.page ?? 1));
+  const pageSize = Math.min(50, Math.max(5, Math.floor(params.pageSize ?? 15)));
+  const conditions: string[] = [];
+  const values: Array<string | number> = [];
+
+  if (params.status && VALID_REPORT_STATUSES.has(params.status as ReportStatus)) {
+    conditions.push('cr.status = ?');
+    values.push(params.status);
+  }
+  if (params.reason && VALID_REPORT_REASONS.has(params.reason as ReportReason)) {
+    conditions.push('cr.reason = ?');
+    values.push(params.reason);
+  }
+  if (params.search && params.search.trim()) {
+    const pattern = `%${params.search.trim()}%`;
+    conditions.push(
+      `(LOWER(COALESCE(s.title, '')) LIKE LOWER(?) OR LOWER(COALESCE(ch.title, '')) LIKE LOWER(?) OR LOWER(cr.details) LIKE LOWER(?) OR LOWER(COALESCE(cr.reporter_label, '')) LIKE LOWER(?))`
+    );
+    values.push(pattern, pattern, pattern, pattern);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const total = Number(
+    (
+      db
+        .prepare(`
+          SELECT COUNT(*) AS cnt
+          FROM content_reports cr
+          LEFT JOIN stories s ON s.id = cr.story_id
+          LEFT JOIN chapters ch ON ch.id = cr.chapter_id
+          ${whereSql}
+        `)
+        .get(...values) as unknown as { cnt: number }
+    ).cnt
+  );
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * pageSize;
+
+  const rows = db
+    .prepare(`
+      SELECT cr.*, s.title AS story_title, ch.title AS chapter_title
+      FROM content_reports cr
+      LEFT JOIN stories s ON s.id = cr.story_id
+      LEFT JOIN chapters ch ON ch.id = cr.chapter_id
+      ${whereSql}
+      ORDER BY CASE cr.status WHEN 'open' THEN 0 WHEN 'in_review' THEN 1 ELSE 2 END, cr.created_at DESC
+      LIMIT ? OFFSET ?
+    `)
+    .all(...values, pageSize, offset) as unknown as ContentReportRow[];
+
+  return {
+    items: rows.map(mapContentReport),
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+    openCount: getOpenReportsCount(),
+  };
+}
+
+export function updateContentReport(
+  reportId: string,
+  patch: {
+    status?: ReportStatus;
+    adminNotes?: string;
+    resolvedBy?: string | null;
+    moderationAction?: 'none' | 'unpublish_chapter' | 'deactivate_story';
+  }
+): { report: ContentReportRecord; actionApplied: string } | null {
+  return runInTransaction(() => {
+    const current = db
+      .prepare('SELECT * FROM content_reports WHERE id = ?')
+      .get(reportId) as unknown as ContentReportRow | undefined;
+    if (!current) return null;
+
+    const ts = nowIso();
+    let actionApplied = 'none';
+    if (patch.moderationAction === 'unpublish_chapter' && current.chapter_id) {
+      db.prepare(`UPDATE chapters SET is_published = 0, updated_at = ? WHERE id = ?`).run(
+        ts,
+        current.chapter_id
+      );
+      touchStory(current.story_id);
+      actionApplied = 'unpublish_chapter';
+    } else if (patch.moderationAction === 'deactivate_story') {
+      db.prepare(
+        `UPDATE stories SET status = 'inactive', is_published = 0, updated_at = ? WHERE id = ?`
+      ).run(ts, current.story_id);
+      actionApplied = 'deactivate_story';
+    }
+
+    const nextStatus: ReportStatus =
+      patch.status ??
+      (actionApplied !== 'none'
+        ? 'resolved'
+        : VALID_REPORT_STATUSES.has(current.status as ReportStatus)
+        ? (current.status as ReportStatus)
+        : 'open');
+    const isTerminal = nextStatus === 'resolved' || nextStatus === 'dismissed';
+    const nextNotes = patch.adminNotes !== undefined ? patch.adminNotes.trim() : current.admin_notes;
+
+    db.prepare(`
+      UPDATE content_reports
+      SET status = ?, admin_notes = ?, resolved_by = ?, resolved_at = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      nextStatus,
+      nextNotes,
+      isTerminal ? patch.resolvedBy ?? current.resolved_by : null,
+      isTerminal ? current.resolved_at ?? ts : null,
+      ts,
+      reportId
+    );
+
+    const updatedRow = db
+      .prepare(`
+        SELECT cr.*, s.title AS story_title, ch.title AS chapter_title
+        FROM content_reports cr
+        LEFT JOIN stories s ON s.id = cr.story_id
+        LEFT JOIN chapters ch ON ch.id = cr.chapter_id
+        WHERE cr.id = ?
+      `)
+      .get(reportId) as unknown as ContentReportRow;
+
+    return { report: mapContentReport(updatedRow), actionApplied };
+  });
+}
+
+// ---------- Phase 1: Site-Wide Settings & Feature Flags ----------
+
+const SITE_CONFIG_KEY = 'site_config';
+
+function mergeSiteConfig(raw: Partial<SiteConfig> | null | undefined): SiteConfig {
+  const banner = raw?.announcementBanner;
+  const tone =
+    banner?.tone === 'warning' || banner?.tone === 'success' || banner?.tone === 'info'
+      ? banner.tone
+      : DEFAULT_SITE_CONFIG.announcementBanner.tone;
+  return {
+    siteName:
+      typeof raw?.siteName === 'string' && raw.siteName.trim()
+        ? raw.siteName.trim().slice(0, 60)
+        : DEFAULT_SITE_CONFIG.siteName,
+    tagline:
+      typeof raw?.tagline === 'string' && raw.tagline.trim()
+        ? raw.tagline.trim().slice(0, 160)
+        : DEFAULT_SITE_CONFIG.tagline,
+    announcementBanner: {
+      enabled: Boolean(banner?.enabled),
+      text: typeof banner?.text === 'string' ? banner.text.trim().slice(0, 280) : '',
+      tone,
+    },
+    featuredCount: Math.min(
+      8,
+      Math.max(1, Math.round(Number(raw?.featuredCount ?? DEFAULT_SITE_CONFIG.featuredCount)))
+    ),
+    rotationSeconds: Math.min(
+      30,
+      Math.max(5, Math.round(Number(raw?.rotationSeconds ?? DEFAULT_SITE_CONFIG.rotationSeconds)))
+    ),
+    allowReaderSignup:
+      typeof raw?.allowReaderSignup === 'boolean'
+        ? raw.allowReaderSignup
+        : DEFAULT_SITE_CONFIG.allowReaderSignup,
+    maintenanceMode: Boolean(raw?.maintenanceMode),
+    maintenanceMessage:
+      typeof raw?.maintenanceMessage === 'string' && raw.maintenanceMessage.trim()
+        ? raw.maintenanceMessage.trim().slice(0, 320)
+        : DEFAULT_SITE_CONFIG.maintenanceMessage,
+    enableComments:
+      typeof raw?.enableComments === 'boolean'
+        ? raw.enableComments
+        : DEFAULT_SITE_CONFIG.enableComments,
+    enableTranslation:
+      typeof raw?.enableTranslation === 'boolean'
+        ? raw.enableTranslation
+        : DEFAULT_SITE_CONFIG.enableTranslation,
+    enableReports:
+      typeof raw?.enableReports === 'boolean'
+        ? raw.enableReports
+        : DEFAULT_SITE_CONFIG.enableReports,
+    enableFollows:
+      typeof raw?.enableFollows === 'boolean'
+        ? raw.enableFollows
+        : DEFAULT_SITE_CONFIG.enableFollows,
+    enableAiTools:
+      typeof raw?.enableAiTools === 'boolean'
+        ? raw.enableAiTools
+        : DEFAULT_SITE_CONFIG.enableAiTools,
+  };
+}
+
+export function getSiteConfig(): SiteConfig {
+  const row = db
+    .prepare('SELECT value_json, updated_at FROM site_settings WHERE key = ?')
+    .get(SITE_CONFIG_KEY) as unknown as { value_json: string; updated_at: string } | undefined;
+  if (!row) return { ...DEFAULT_SITE_CONFIG };
+  try {
+    const parsed = JSON.parse(row.value_json) as Partial<SiteConfig>;
+    return { ...mergeSiteConfig(parsed), updatedAt: row.updated_at };
+  } catch {
+    return { ...DEFAULT_SITE_CONFIG };
+  }
+}
+
+export function updateSiteConfig(
+  patch: Partial<SiteConfig>,
+  updatedBy: string | null
+): SiteConfig {
+  const current = getSiteConfig();
+  const next = mergeSiteConfig({
+    ...current,
+    ...patch,
+    announcementBanner: {
+      ...current.announcementBanner,
+      ...(patch.announcementBanner ?? {}),
+    },
+  });
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO site_settings (key, value_json, updated_by, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value_json = excluded.value_json,
+      updated_by = excluded.updated_by,
+      updated_at = excluded.updated_at
+  `).run(SITE_CONFIG_KEY, JSON.stringify(next), updatedBy, ts);
+  return { ...next, updatedAt: ts };
+}
+
+// ---------- Phase 1: Promo Codes, Trials & Gifts ----------
+
+interface PromoCodeRow {
+  id: string;
+  code: string;
+  discount_type: string;
+  value: number;
+  max_uses: number | null;
+  used_count: number;
+  expires_at: string | null;
+  active: number;
+  notes: string;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const VALID_PROMO_TYPES = new Set<PromoDiscountType>([
+  'percent',
+  'fixed_cents',
+  'trial_days',
+  'gift_months',
+]);
+
+function mapPromoCode(row: PromoCodeRow): PromoCodeRecord {
+  const discountType = VALID_PROMO_TYPES.has(row.discount_type as PromoDiscountType)
+    ? (row.discount_type as PromoDiscountType)
+    : 'percent';
+  return {
+    id: row.id,
+    code: row.code,
+    discountType,
+    value: Number(row.value),
+    maxUses: row.max_uses === null ? null : Number(row.max_uses),
+    usedCount: Number(row.used_count),
+    expiresAt: row.expires_at,
+    active: Boolean(row.active),
+    notes: row.notes ?? '',
+    createdBy: row.created_by,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listPromoCodes(): PromoCodeRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM promo_codes ORDER BY created_at DESC')
+    .all() as unknown as PromoCodeRow[];
+  return rows.map(mapPromoCode);
+}
+
+export function createPromoCode(input: {
+  code: string;
+  discountType: PromoDiscountType;
+  value: number;
+  maxUses?: number | null;
+  expiresAt?: string | null;
+  active?: boolean;
+  notes?: string;
+  createdBy?: string | null;
+}): PromoCodeRecord {
+  const id = `promo_${crypto.randomUUID().slice(0, 12)}`;
+  const normalizedCode = input.code.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  const ts = nowIso();
+  db.prepare(`
+    INSERT INTO promo_codes (
+      id, code, discount_type, value, max_uses, used_count,
+      expires_at, active, notes, created_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    normalizedCode,
+    input.discountType,
+    Math.max(1, Math.round(input.value)),
+    input.maxUses && input.maxUses > 0 ? Math.round(input.maxUses) : null,
+    input.expiresAt?.trim() ? input.expiresAt.trim() : null,
+    input.active === false ? 0 : 1,
+    (input.notes ?? '').trim(),
+    input.createdBy ?? null,
+    ts,
+    ts
+  );
+  const row = db
+    .prepare('SELECT * FROM promo_codes WHERE id = ?')
+    .get(id) as unknown as PromoCodeRow;
+  return mapPromoCode(row);
+}
+
+export function updatePromoCode(
+  promoId: string,
+  patch: {
+    active?: boolean;
+    maxUses?: number | null;
+    expiresAt?: string | null;
+    notes?: string;
+  }
+): PromoCodeRecord | null {
+  const current = db
+    .prepare('SELECT * FROM promo_codes WHERE id = ?')
+    .get(promoId) as unknown as PromoCodeRow | undefined;
+  if (!current) return null;
+  const ts = nowIso();
+  db.prepare(`
+    UPDATE promo_codes
+    SET active = ?, max_uses = ?, expires_at = ?, notes = ?, updated_at = ?
+    WHERE id = ?
+  `).run(
+    patch.active !== undefined ? (patch.active ? 1 : 0) : current.active,
+    patch.maxUses !== undefined
+      ? patch.maxUses && patch.maxUses > 0
+        ? Math.round(patch.maxUses)
+        : null
+      : current.max_uses,
+    patch.expiresAt !== undefined
+      ? patch.expiresAt && patch.expiresAt.trim()
+        ? patch.expiresAt.trim()
+        : null
+      : current.expires_at,
+    patch.notes !== undefined ? patch.notes.trim() : current.notes,
+    ts,
+    promoId
+  );
+  const row = db
+    .prepare('SELECT * FROM promo_codes WHERE id = ?')
+    .get(promoId) as unknown as PromoCodeRow;
+  return mapPromoCode(row);
+}
+
+export function deletePromoCode(promoId: string): boolean {
+  const res = db.prepare('DELETE FROM promo_codes WHERE id = ?').run(promoId);
+  return Number(res.changes ?? 0) > 0;
+}
+
+function validatePromoCodeInternal(
+  rawCode: string,
+  plan: SubscriptionPlan,
+  userId?: string | null
+): {
+  valid: boolean;
+  error?: string;
+  promoId?: string;
+  result: PromoValidationResult;
+} {
+  const plans = getBillingPlans();
+  const originalAmountCents =
+    plan === 'yearly' ? plans.yearlyPriceCents : plans.monthlyPriceCents;
+  const normalizedCode = rawCode.trim().toUpperCase();
+  const emptyResult: PromoValidationResult = {
+    valid: false,
+    code: normalizedCode,
+    discountType: 'percent',
+    value: 0,
+    originalAmountCents,
+    discountCents: 0,
+    finalAmountCents: originalAmountCents,
+    bonusDays: 0,
+    summary: '',
+  };
+
+  if (!normalizedCode) {
+    return { valid: false, error: 'Enter a promo code.', result: emptyResult };
+  }
+  const row = db
+    .prepare('SELECT * FROM promo_codes WHERE UPPER(code) = ?')
+    .get(normalizedCode) as unknown as PromoCodeRow | undefined;
+  if (!row) {
+    return { valid: false, error: 'Promo code not found.', result: emptyResult };
+  }
+  if (!row.active) {
+    return { valid: false, error: 'This promo code is no longer active.', result: emptyResult };
+  }
+  if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+    return { valid: false, error: 'This promo code has expired.', result: emptyResult };
+  }
+  if (row.max_uses !== null && row.used_count >= row.max_uses) {
+    return {
+      valid: false,
+      error: 'This promo code has reached its redemption limit.',
+      result: emptyResult,
+    };
+  }
+  if (userId) {
+    const already = db
+      .prepare('SELECT 1 FROM promo_redemptions WHERE promo_id = ? AND user_id = ? LIMIT 1')
+      .get(row.id, userId);
+    if (already) {
+      return {
+        valid: false,
+        error: 'You have already redeemed this promo code.',
+        result: emptyResult,
+      };
+    }
+  }
+
+  const promo = mapPromoCode(row);
+  let discountCents = 0;
+  let finalAmountCents = originalAmountCents;
+  let bonusDays = 0;
+  let summary = '';
+
+  if (promo.discountType === 'percent') {
+    const pct = Math.min(100, Math.max(1, promo.value));
+    discountCents = Math.round((originalAmountCents * pct) / 100);
+    finalAmountCents = Math.max(0, originalAmountCents - discountCents);
+    summary = `${pct}% off applied`;
+  } else if (promo.discountType === 'fixed_cents') {
+    discountCents = Math.min(originalAmountCents, Math.max(1, promo.value));
+    finalAmountCents = Math.max(0, originalAmountCents - discountCents);
+    summary = `${(discountCents / 100).toFixed(2)} ${plans.currency} off applied`;
+  } else if (promo.discountType === 'trial_days') {
+    bonusDays = Math.max(1, promo.value);
+    discountCents = originalAmountCents;
+    finalAmountCents = 0;
+    summary = `${bonusDays}-day free trial`;
+  } else if (promo.discountType === 'gift_months') {
+    bonusDays = Math.max(1, promo.value) * 30;
+    discountCents = originalAmountCents;
+    finalAmountCents = 0;
+    summary = `${promo.value} free ${promo.value === 1 ? 'month' : 'months'} gift`;
+  }
+
+  return {
+    valid: true,
+    promoId: promo.id,
+    result: {
+      valid: true,
+      code: promo.code,
+      discountType: promo.discountType,
+      value: promo.value,
+      originalAmountCents,
+      discountCents,
+      finalAmountCents,
+      bonusDays,
+      summary,
+    },
+  };
+}
+
+export function validatePromoCode(
+  rawCode: string,
+  plan: SubscriptionPlan,
+  userId?: string | null
+): { valid: boolean; error?: string; result: PromoValidationResult } {
+  const checked = validatePromoCodeInternal(rawCode, plan, userId);
+  return { valid: checked.valid, error: checked.error, result: checked.result };
 }

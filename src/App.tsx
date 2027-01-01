@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, CheckCircle2, Compass, GitMerge, Loader2, ShieldAlert, Undo2, X } from 'lucide-react';
+import { BookOpen, CheckCircle2, Compass, GitMerge, Loader2, ShieldAlert, Undo2, Wrench, X } from 'lucide-react';
 import { api, ApiError } from './api';
 import type { StoryPayload } from './api';
 import type { AccountModalTab } from './components/AccountMenu';
@@ -20,6 +20,7 @@ import { OpenRouterModal } from './components/OpenRouterModal';
 import { OutlineDrawer } from './components/OutlineDrawer';
 import { ReaderDock } from './components/ReaderDock';
 import { ReaderView } from './components/ReaderView';
+import { ReportIssueModal } from './components/ReportIssueModal';
 import { RichTextView } from './components/RichTextView';
 import { SplitChapterModal } from './components/SplitChapterModal';
 import { StorySettingsModal } from './components/StorySettingsModal';
@@ -38,7 +39,7 @@ import {
   safeInternalNextPath,
 } from './utils/router';
 import type { AppRoute } from './utils/router';
-import { AI_MODELS, countWords, DEFAULT_STORY_CONFIG, getFreeChapterCount, hasCustomFreemiumSelection, isOpenRouterModelId } from './types';
+import { AI_MODELS, countWords, DEFAULT_SITE_CONFIG, DEFAULT_STORY_CONFIG, getFreeChapterCount, hasCustomFreemiumSelection, isOpenRouterModelId } from './types';
 import type {
   AccessTier,
   AdminTab,
@@ -54,6 +55,7 @@ import type {
   OpenRouterModelOption,
   ReactionType,
   SavedPrompt,
+  SiteConfig,
   Story,
   StoryDetail,
   StoryLength,
@@ -121,6 +123,8 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
 
   const [editorHelpOpen, setEditorHelpOpen] = useState(false);
+  const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
+  const [showReportModal, setShowReportModal] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authModal, setAuthModal] = useState<{ tab: AuthTab; reason?: string } | null>(null);
   const isAdmin = user?.role === 'admin';
@@ -325,16 +329,20 @@ export default function App() {
   const loadLibrary = useCallback(async () => {
     setLoadingStories(true);
     try {
-      const [meRes, storiesRes, billingRes] = await Promise.all([
+      const [meRes, storiesRes, billingRes, siteCfgRes] = await Promise.all([
         api.getMe().catch(() => ({ user: null })),
         api.listStories(),
         api.getBillingPlans().catch(() => null),
+        api.getSiteConfig().catch(() => null),
       ]);
       const currentUser = meRes.user ?? null;
       setUser(currentUser);
       setStories(storiesRes.stories);
       if (billingRes?.plans) {
         setBillingPlans(billingRes.plans);
+      }
+      if (siteCfgRes?.config) {
+        setSiteConfig(siteCfgRes.config);
       }
       if (currentUser) {
         void api
@@ -2193,6 +2201,32 @@ export default function App() {
           }
         />
 
+        {siteConfig.announcementBanner.enabled && siteConfig.announcementBanner.text.trim() && (
+          <div
+            role="status"
+            data-testid="site-announcement-banner"
+            className={`border-b px-4 py-2 text-center text-xs font-medium lg:px-6 ${
+              siteConfig.announcementBanner.tone === 'warning'
+                ? 'border-amber-300/70 bg-amber-50 text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/50 dark:text-amber-200'
+                : siteConfig.announcementBanner.tone === 'success'
+                ? 'border-teal-300/70 bg-teal-50 text-teal-900 dark:border-teal-800/60 dark:bg-teal-950/50 dark:text-teal-200'
+                : 'border-sky-300/70 bg-sky-50 text-sky-900 dark:border-sky-800/60 dark:bg-sky-950/50 dark:text-sky-200'
+            }`}
+          >
+            {siteConfig.announcementBanner.text}
+          </div>
+        )}
+
+        {siteConfig.maintenanceMode && isAdmin && (
+          <div
+            data-testid="maintenance-admin-bar"
+            className="flex flex-wrap items-center justify-center gap-2 border-b border-amber-400/60 bg-amber-500/15 px-4 py-1.5 text-center text-[11px] font-medium text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+          >
+            <Wrench className="h-3.5 w-3.5 shrink-0" />
+            <span>Maintenance mode is active — visible only to administrators.</span>
+          </div>
+        )}
+
         {error && (
           <div className="mx-auto w-full max-w-7xl px-4 pt-3 lg:px-6">
             <ErrorBanner
@@ -2212,6 +2246,31 @@ export default function App() {
               Checking session…
             </div>
           </main>
+        ) : siteConfig.maintenanceMode && !isAdmin && view !== 'login' ? (
+          <main className="flex flex-1 items-center justify-center px-4 py-24">
+            <div
+              data-testid="maintenance-screen"
+              className="mx-auto flex max-w-md flex-col items-center rounded-xl border border-slate-200 bg-white p-8 text-center shadow-sm dark:border-slate-800 dark:bg-[#11161D]"
+            >
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-700 dark:bg-amber-400/15 dark:text-amber-300">
+                <Wrench className="h-6 w-6" />
+              </div>
+              <h1 className="mt-4 font-display text-2xl font-semibold text-slate-900 dark:text-slate-50">
+                We’ll be right back
+              </h1>
+              <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                {siteConfig.maintenanceMessage ||
+                  'KathaaKaar is undergoing brief scheduled maintenance. Please check back shortly.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate({ view: 'login', next: '/admin/settings' })}
+                className="mt-6 rounded-md border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                Administrator sign in
+              </button>
+            </div>
+          </main>
         ) : view === 'login' ? (
           <main className="flex flex-1 flex-col">
             <LoginPage
@@ -2229,6 +2288,7 @@ export default function App() {
                 onTabChange={(nextTab) => navigate({ view: 'admin', tab: nextTab })}
                 onOpenStory={(id) => void handleOpenStory(id)}
                 onPlansUpdated={(nextPlans) => setBillingPlans(nextPlans)}
+                onSiteConfigUpdated={(nextCfg) => setSiteConfig(nextCfg)}
                 onStoriesChanged={() => {
                   void api
                     .listStories()
@@ -2366,6 +2426,8 @@ export default function App() {
               onSetStoryStatus={(id, title, nextStatus) =>
                 void handleSetStoryStatus(id, title, nextStatus)
               }
+              featuredCount={siteConfig.featuredCount}
+              rotationSeconds={siteConfig.rotationSeconds}
             />
           </main>
         ) : (
@@ -2682,6 +2744,8 @@ export default function App() {
                   }}
                   onReactToChapter={(r) => void handleReactToChapter(activeChapter.id, r)}
                   reactingChapter={reactingChapter}
+                  enableReports={siteConfig.enableReports}
+                  onReportIssue={() => setShowReportModal(true)}
                 />
               )}
             </div>
@@ -2778,10 +2842,26 @@ export default function App() {
               void refreshActiveStory(activeStory.id, activeChapterId).catch(() => null);
             }
             showToast(
-              `Premium ${payment.plan} plan active (${payment.cardBrand} ···· ${payment.cardLast4}).`
+              payment.amountCents === 0
+                ? `Premium ${payment.plan} access activated with promo code.`
+                : `Premium ${payment.plan} plan active (${payment.cardBrand} ···· ${payment.cardLast4}).`
             );
           }}
           onClose={() => setSubscriptionModal(null)}
+        />
+      )}
+
+      {showReportModal && activeStory && (
+        <ReportIssueModal
+          storyId={activeStory.id}
+          storyTitle={activeStory.title}
+          chapterId={activeChapter?.id ?? null}
+          chapterTitle={activeChapter?.title ?? null}
+          onSubmitted={() => {
+            setShowReportModal(false);
+            showToast('Thanks — your report has been sent for moderation.');
+          }}
+          onClose={() => setShowReportModal(false)}
         />
       )}
 
